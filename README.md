@@ -1,16 +1,19 @@
 # signals
 
-Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals for Go (1:1 aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`).
+**English** | [简体中文](./README.zh-CN.md)
+
+Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals for Go 1.27+ (1:1 aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`).
 
 📖 **Documentation**:
-- **[详细中文使用指南与架构手册 (`docs/guide.md`)](./docs/guide.md)** — 完整的架构原理、API 详解、并发规范、内存布局与 FAQ
-- **GoDoc Reference (`doc.go` & `example_test.go`)** — Run `go doc github.com/loom-go/signals` for package documentation and runnable examples
+- **[Developer Guide & Architecture Manual (`docs/guide.md`)](./docs/guide.md)** — In-depth architecture, full API reference, concurrency contract, memory layout, and FAQ
+- **[详细中文使用指南与架构手册 (`docs/guide.zh-CN.md`)](./docs/guide.zh-CN.md)** — 完整的中文架构原理、API 详解、并发规范、内存布局与 FAQ
+- **GoDoc Reference ([`doc.go`](./doc.go) & [`example_test.go`](./example_test.go))** — Run `go doc github.com/gradii/signals` for package documentation and runnable examples
 
 ## Highlights
 
 - **Pure Single-Goroutine & Lock-Free Graph**: Zero `Owner` trees, zero `Runtime` singletons, zero `goid` lookups, and zero mutexes on reactive reads, writes, derivations, or effect flushes.
 - **Glitch-Free Two-Phase Push-Pull**: Eager dirty-flag propagation paired with lazy versioned (`version` + `graphEpoch`) polling guarantees diamond-consistent derived values without redundant recomputations.
-- **Automatic Non-Live GC**: `Computed` and `LinkedSignal` nodes only attach reverse subscriber links while actively observed by a live `Watch` / `Effect`; unreferenced derived signals are garbage-collected automatically with no `Dispose()` required.
+- **Automatic Non-Live GC**: `Computed` and `LinkedSignal` nodes only attach reverse subscriber links while actively observed by a live `Watch` / `Effect`; unreferenced derived signals are garbage-collected automatically with no `Destroy()` required.
 - **Cache-Line Compact & Zero Steady-State Allocations**:
   - `Signal[int]`: **64 B** (1 cache line, 1 heap allocation)
   - `Computed[int]`: **232 B** (1 heap allocation)
@@ -22,7 +25,7 @@ Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals fo
 ## Installation
 
 ```bash
-go get github.com/loom-go/signals
+go get github.com/gradii/signals
 ```
 
 ## Quick Start
@@ -33,7 +36,7 @@ package main
 import (
 	"fmt"
 
-	"github.com/loom-go/signals"
+	"github.com/gradii/signals"
 )
 
 func main() {
@@ -52,7 +55,7 @@ func main() {
 		v := double.Get()
 		fmt.Println("double =", v)
 		onCleanup(func() {
-			// Runs before next effect execution or on Destroy().
+			// Runs untracked before next effect execution or on Destroy().
 		})
 	}, signals.EffectOptions{DestroyRef: destroyRef})
 

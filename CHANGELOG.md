@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — `github.com/loom-go/signals`
+## Unreleased — `github.com/gradii/signals`
 
 ### Breaking Architecture Refactor
 

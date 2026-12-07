@@ -1,4 +1,4 @@
-module github.com/loom-go/signals
+module github.com/gradii/signals
 
 go 1.27
 

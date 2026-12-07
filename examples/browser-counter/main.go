@@ -5,7 +5,7 @@ package main
 import (
 	"syscall/js"
 
-	"github.com/loom-go/signals"
+	"github.com/gradii/signals"
 )
 
 func main() {
