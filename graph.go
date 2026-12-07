@@ -339,11 +339,13 @@ func producerNotifyConsumers(p *producerNode) {
 		inNotificationPhase = prev
 	}()
 
-	for link := p.consumersHead; link != nil; link = link.nextSub {
+	for link := p.consumersHead; link != nil; {
+		next := link.nextSub
 		sub := link.sub
-		if !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
+		if sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
 			consumerMarkDirty(sub)
 		}
+		link = next
 	}
 }
 

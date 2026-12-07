@@ -33,6 +33,9 @@ type LinkedSignal[T any] struct {
 
 // NewLinkedSignal creates a writable derived signal from computation.
 func NewLinkedSignal[T any](computation func() T, options ...LinkedSignalOptions[T]) *LinkedSignal[T] {
+	if computation == nil {
+		panic("signals: NewLinkedSignal computation cannot be nil")
+	}
 	var opts LinkedSignalOptions[T]
 	if len(options) > 0 {
 		opts = options[0]
@@ -57,6 +60,9 @@ func NewLinkedSignalWithPrev[S, D any](
 	computation func(src S, prev *LinkedPrevious[S, D]) D,
 	options ...LinkedSignalOptions[D],
 ) *LinkedSignal[D] {
+	if source == nil || computation == nil {
+		panic("signals: NewLinkedSignalWithPrev source and computation cannot be nil")
+	}
 	var opts LinkedSignalOptions[D]
 	if len(options) > 0 {
 		opts = options[0]
@@ -107,6 +113,7 @@ type linkedSignalNode[S, D any] struct {
 	sourceValue S
 	value       D
 	prevSlot    LinkedPrevious[S, D]
+	hasSource   bool
 
 	shorthand   func() D
 	source      func() S
@@ -194,6 +201,9 @@ func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
 }
 
 func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
+	if updater == nil {
+		panic("signals: LinkedSignal.Update updater cannot be nil")
+	}
 	enterGoroutine("LinkedSignal.Update", l.debugName)
 	defer leaveGoroutine()
 
@@ -245,6 +255,7 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	oldSrc := l.sourceValue
 	oldState := l.state
 	oldValid := oldState == stateValue
+	oldHasPrev := oldValid && l.hasSource
 	l.state = stateComputing
 	l.addFlag(flagUnset)
 
@@ -275,7 +286,7 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 			newVal = l.shorthand()
 		} else {
 			newSrc = l.source()
-			if !oldValid {
+			if !oldHasPrev {
 				newVal = l.computePrev(newSrc, nil)
 			} else {
 				l.prevSlot = LinkedPrevious[S, D]{Source: oldSrc, Value: oldVal}
@@ -291,9 +302,7 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	}()
 
 	if panicked {
-		var zeroS S
 		var zeroD D
-		l.sourceValue = zeroS
 		l.value = zeroD
 		l.err = caughtErr
 		l.state = stateErrored
@@ -303,13 +312,19 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	}
 
 	if oldValid && wasEqual {
-		l.sourceValue = newSrc
+		if l.shorthand == nil {
+			l.sourceValue = newSrc
+			l.hasSource = true
+		}
 		l.value = oldVal
 		cErrClear(&l.err, &l.state, &l.producerNode)
 		return
 	}
 
-	l.sourceValue = newSrc
+	if l.shorthand == nil {
+		l.sourceValue = newSrc
+		l.hasSource = true
+	}
 	l.value = newVal
 	cErrClear(&l.err, &l.state, &l.producerNode)
 	l.version++

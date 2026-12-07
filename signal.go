@@ -82,6 +82,9 @@ func (s *Signal[T]) Set(newValue T) {
 
 // Update computes and sets a new value from the current value without tracking the read.
 func (s *Signal[T]) Update(updater func(current T) T) {
+	if updater == nil {
+		panic("signals: Signal.Update updater cannot be nil")
+	}
 	enterGoroutine("Signal.Update", s.debugName)
 	defer leaveGoroutine()
 

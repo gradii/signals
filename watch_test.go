@@ -429,4 +429,119 @@ func TestWatchAndEffects(t *testing.T) {
 		trackedAfterRecover.Set(20)
 		assert.Equal(t, []int{10, 20}, seen)
 	})
+
+	t.Run("SetScheduler wakes immediately if work is already pending and Flush re-notifies scheduler after mid-batch panic", func(t *testing.T) {
+		// Enqueue async work while scheduler is nil (simulating fast background completion before loop setup).
+		ranAsync := false
+		ScheduleAsync(func() {
+			ranAsync = true
+		})
+
+		wakeCount := 0
+		prev := SetScheduler(func(_ func()) {
+			wakeCount++
+		})
+		defer func() {
+			SetScheduler(prev)
+			Flush()
+		}()
+
+		assert.Equal(t, 1, wakeCount, "SetScheduler must notify immediately when inbox already has pending items")
+		Flush()
+		assert.True(t, ranAsync)
+
+		// Now queue 2 dirty effects where the first panics: Flush unwind must re-notify customScheduler for the remaining effect.
+		src := NewSignal(0)
+		var secondRan []int
+		e1 := Effect(func(_ CleanupRegisterFn) {
+			if src.Get() == 1 {
+				panic("tick1 panic")
+			}
+		})
+		defer e1.Destroy()
+		e2 := Effect(func(_ CleanupRegisterFn) {
+			secondRan = append(secondRan, src.Get())
+		})
+		defer e2.Destroy()
+
+		wakeCount = 0
+		src.Set(1)
+		assert.Equal(t, 1, wakeCount)
+
+		assert.PanicsWithValue(t, "tick1 panic", func() {
+			Flush()
+		})
+		assert.Equal(t, 2, wakeCount, "Flush unwind with remaining queued effects must re-notify customScheduler")
+
+		Flush()
+		assert.Equal(t, []int{0, 1}, secondRan)
+	})
+
+	t.Run("multiple onCleanup registrations chain without overwriting, self-destroy runs late cleanup, and async onCleanup panics", func(t *testing.T) {
+		s := NewSignal(1)
+		var cleanLog []string
+		var leakedRegister CleanupRegisterFn
+
+		var ref *EffectRef
+		ref = Effect(func(onCleanup CleanupRegisterFn) {
+			leakedRegister = onCleanup
+			v := s.Get()
+			if v == 1 {
+				onCleanup(func() { cleanLog = append(cleanLog, "c1") })
+				onCleanup(func() { cleanLog = append(cleanLog, "c2") })
+				onCleanup(func() { cleanLog = append(cleanLog, "c3") })
+				return
+			}
+			// Self-destroy mid-run, then register another cleanup afterwards:
+			ref.Destroy()
+			onCleanup(func() { cleanLog = append(cleanLog, "post-destroy") })
+		})
+		defer ref.Destroy()
+
+		// Calling saved onCleanup outside synchronous Watch/Effect execution must panic!
+		assert.Panics(t, func() {
+			leakedRegister(func() {})
+		})
+
+		s.Set(2)
+		assert.Equal(t, []string{"c1", "c2", "c3", "post-destroy"}, cleanLog)
+	})
+
+	t.Run("CreateWatch destroying itself inside schedule hook does not skip sibling watchers", func(t *testing.T) {
+		s := NewSignal(0)
+		w2Notified := 0
+
+		var w1 *Watch
+		w1 = CreateWatch(
+			func(_ CleanupRegisterFn) { _ = s.Get() },
+			func(_ *Watch) { w1.Destroy() },
+			false,
+		)
+		w2 := CreateWatch(
+			func(_ CleanupRegisterFn) { _ = s.Get() },
+			func(_ *Watch) { w2Notified++ },
+			false,
+		)
+		defer w2.Destroy()
+
+		w1.Run()
+		w2.Run()
+
+		s.Set(1)
+		assert.Equal(t, 1, w2Notified, "sibling watch w2 must still be notified when w1 destroys itself in schedule")
+	})
+
+	t.Run("nil callback arguments panic immediately across constructors", func(t *testing.T) {
+		s := NewSignal(1)
+		assert.Panics(t, func() { s.Update(nil) })
+		assert.Panics(t, func() { _ = NewComputed[int](nil) })
+		assert.Panics(t, func() { _ = NewLinkedSignal[int](nil) })
+		assert.Panics(t, func() { _ = NewLinkedSignalWithPrev[int, int](nil, func(int, *LinkedPrevious[int, int]) int { return 0 }) })
+		assert.Panics(t, func() { _ = NewLinkedSignalWithPrev[int, int](s.Get, nil) })
+		assert.Panics(t, func() { _ = CreateWatch(nil, nil, false) })
+		assert.Panics(t, func() { _ = Effect(nil) })
+		assert.Panics(t, func() { Batch(nil) })
+		assert.Panics(t, func() { _ = Untrack[int](nil) })
+		assert.Panics(t, func() { UntrackDo(nil) })
+	})
 }

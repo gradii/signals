@@ -150,6 +150,9 @@ func NewResource[R, T any](
 	loader func(ctx context.Context, params R) (T, error),
 	options ...ResourceOptions[T],
 ) *Resource[T] {
+	if loader == nil {
+		panic("signals: NewResource loader cannot be nil")
+	}
 	var optParams func() (R, bool)
 	if params != nil {
 		optParams = func() (R, bool) {
@@ -172,6 +175,9 @@ func NewResourceWithOpt[R, T any](
 	loader func(ctx context.Context, req ResourceRequest[R]) (T, error),
 	options ...ResourceOptions[T],
 ) *Resource[T] {
+	if loader == nil {
+		panic("signals: NewResourceWithOpt loader cannot be nil")
+	}
 	var opts ResourceOptions[T]
 	if len(options) > 0 {
 		opts = options[0]
@@ -429,6 +435,11 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 			if r.destroyed || ctx.Err() != nil || r.activeReqID != reqID {
 				return
 			}
+			// Pull r.state untracked first so any same-frame upstream params change queued
+			// before Flush() advances st.reqID and discards this stale completion cleanly.
+			if st := Untrack(r.state.Get); st.reqID != reqID {
+				return
+			}
 			r.cancelLoad = nil
 			r.activeReqID = 0
 			if err != nil {
@@ -476,6 +487,7 @@ func (r *resourceImpl[R, T]) Value() T {
 }
 
 func (r *resourceImpl[R, T]) Get() (T, error) {
+	checkGoroutine("Resource.Get", r.debugName)
 	st := r.state.Get()
 	if st.status == ResourceError {
 		return r.defaultValue, st.err
@@ -570,6 +582,9 @@ func (r *resourceImpl[R, T]) Set(value T) {
 }
 
 func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
+	if updater == nil {
+		panic("signals: Resource.Update updater cannot be nil")
+	}
 	enterGoroutine("Resource.Update", r.debugName)
 	defer leaveGoroutine()
 

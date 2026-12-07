@@ -237,7 +237,7 @@ _ = ref // 也可随时单独调用 ref.Destroy()
 
 **`Effect` 与 `DestroyRef` 的可靠性保障：**
 - `Effect` 内部**允许**写入其他 `Signal`（`flagAllowWrites`）。首次同步执行包裹在 `Batch` 中，因此自触发的写入会在首次依赖收集完整结束后按 FIFO 波次干净收敛。
-- `onCleanup` 回调在无追踪上下文中运行，且若下一次 `Effect` 执行没有再次调用 `onCleanup(...)`，旧清理函数不会重复触发。
+- `onCleanup` 回调在无追踪上下文中运行；同一轮 `Effect` 执行中若多次调用 `onCleanup(...)`，所有已注册的清理函数都会按顺序链式执行（单次注册保持 0 额外堆分配）；若下一次执行没有再次调用 `onCleanup(...)`，旧清理函数不会重复触发。
 - 若 `Effect` 在构造期的首次同步执行就发生 panic，运行时会自动将其从已读取的 `Signal` 上解绑销毁，绝不留下无法被调用方清理的“幽灵订阅”。
 - `DestroyRef.Destroy()` 具备**异常隔离**：即使其中某个销毁回调发生 panic，排在后面的其余 `Effect` 断连与 `Resource` Context 取消回调依然会全部执行完毕，最后再重抛第一个捕获到的 panic。
 
@@ -466,9 +466,9 @@ func main() {
 
 激活后，以下两类违规操作会立即抛出结构化的 `*signals.CrossGoroutineError`（支持 `errors.As`）：
 1. **任何后台 Goroutine 直接调用 `Get`、`Set`、`Update`、`Effect`、`Flush` 等 API**（即使主协程当时恰好处于空闲休眠状态，只要绑定了 `BindGoroutine()` 也会 100% 拦截）：
-   `signals: Signal.Set ("counter") called from goroutine 34, but reactive graph is owned by goroutine 1; use Resource or ScheduleAsync + Flush on the owning goroutine`
+   `signals: illegal cross-goroutine reactive access Signal.Set ("counter") from goroutine 34 (owned by goroutine 1); use Resource or ScheduleAsync`
 2. **在 `Resource` 的后台 `loader` 函数中直接读写任何 Signal**（无需调用 `BindGoroutine()` 也会在 `-race` / `sigdebug` 下自动 100% 拦截）：
-   `signals: Signal.Get ("token") called from background Resource loader goroutine 21; pass reactive inputs via Resource params or enqueue mutations via ScheduleAsync`
+   `signals: illegal reactive access Signal.Get ("token") inside Resource background loader (goroutine 21); read reactive dependencies in Resource params and deliver updates via return value or ScheduleAsync`
 
 ---
 

@@ -439,4 +439,69 @@ func TestResource(t *testing.T) {
 		flushUntil(func() bool { return observed != -1 })
 		assert.Equal(t, 4200, observed)
 	})
+
+	t.Run("discards stale inbox completion when params change on main goroutine in the same frame before Flush", func(t *testing.T) {
+		inboxPosted := make(chan struct{}, 4)
+		prev := SetScheduler(func(_ func()) {
+			select {
+			case inboxPosted <- struct{}{}:
+			default:
+			}
+		})
+		defer func() {
+			SetScheduler(prev)
+			Flush()
+		}()
+
+		id := NewSignal(1)
+		allowReq1Finish := make(chan struct{})
+
+		res := NewResource(
+			id.Get,
+			func(ctx context.Context, v int) (string, error) {
+				if v == 1 {
+					<-allowReq1Finish
+				}
+				return fmt.Sprintf("payload-%d", v), nil
+			},
+		)
+		defer res.Destroy()
+
+		// Let req 1 finish in the background and enqueue its ScheduleAsync delivery into inboxActive.
+		close(allowReq1Finish)
+		select {
+		case <-inboxPosted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for req 1 ScheduleAsync delivery")
+		}
+
+		// BEFORE Flush() drains inboxActive, change id to 2 on the main goroutine!
+		// Now inboxActive holds req 1's completion while effectActive holds runLoadEffect for id == 2.
+		id.Set(2)
+
+		// Flush() drains inboxActive first, then runs effectActive:
+		// req 1's stale payload-1 MUST be discarded, and req 2 MUST be launched and resolved!
+		Flush()
+
+		deadline := time.After(2 * time.Second)
+		for res.IsLoading() {
+			select {
+			case <-inboxPosted:
+				Flush()
+			case <-deadline:
+				t.Fatal("timed out waiting for req 2 to resolve after same-frame param change")
+			}
+		}
+		assert.Equal(t, ResourceResolved, res.Status())
+		assert.Equal(t, "payload-2", res.Value())
+	})
+
+	t.Run("panics immediately when constructed with nil loader or updated with nil updater", func(t *testing.T) {
+		assert.Panics(t, func() {
+			_ = NewResource[int, string](nil, nil)
+		})
+		assert.Panics(t, func() {
+			_ = NewResourceWithOpt[int, string](nil, nil)
+		})
+	})
 }

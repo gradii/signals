@@ -252,12 +252,13 @@ func TestLinkedSignal(t *testing.T) {
 		linked.Set("MANUAL")
 		assert.Equal(t, "MANUAL", linked.Get())
 
-		// Next upstream recovery sees MANUAL as prev.Value!
+		// Next upstream recovery sees MANUAL as prev.Value AND "apple" as prev.Source!
 		shouldFail.Set(false)
 		src.Set("pear")
 		assert.Equal(t, "PEAR", linked.Get())
 		assert.Len(t, seenPrev, 2)
 		assert.NotNil(t, seenPrev[1])
+		assert.Equal(t, "apple", seenPrev[1].Source)
 		assert.Equal(t, "MANUAL", seenPrev[1].Value)
 	})
 
@@ -323,5 +324,37 @@ func TestLinkedSignal(t *testing.T) {
 
 		step.Set(2)
 		assert.Equal(t, []string{"linked-err-1", "linked-err-2"}, seen)
+	})
+
+	t.Run("passes nil prev when initial source panicked even if manually overridden via Set before first valid source", func(t *testing.T) {
+		type cfg struct{ host string }
+		ready := NewSignal(false)
+		var gotNonNilPrev bool
+
+		ls := NewLinkedSignalWithPrev(
+			func() *cfg {
+				if !ready.Get() {
+					panic("not ready")
+				}
+				return &cfg{host: "prod"}
+			},
+			func(c *cfg, prev *LinkedPrevious[*cfg, string]) string {
+				if prev != nil {
+					gotNonNilPrev = true
+					// Would nil-deref if a zero *cfg were fabricated into prev.Source!
+					return prev.Source.host + "->" + c.host
+				}
+				return c.host
+			},
+		)
+
+		// Override manually while initial source panics (no valid source has ever existed).
+		ls.Set("manual-boot")
+		assert.Equal(t, "manual-boot", ls.Get())
+
+		// Now source succeeds for the first time: prev MUST be nil because no prior Source ever existed!
+		ready.Set(true)
+		assert.Equal(t, "prod", ls.Get())
+		assert.False(t, gotNonNilPrev)
 	})
 }

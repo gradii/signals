@@ -15,6 +15,9 @@ type Computed[T any] struct {
 // NewComputed creates a derived read-only signal that lazily evaluates computation on demand
 // and caches its result (or panic) until an upstream dependency changes.
 func NewComputed[T any](computation func() T, options ...SignalOptions[T]) *Computed[T] {
+	if computation == nil {
+		panic("signals: NewComputed computation cannot be nil")
+	}
 	var opts SignalOptions[T]
 	if len(options) > 0 {
 		opts = options[0]

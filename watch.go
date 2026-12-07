@@ -89,8 +89,27 @@ var (
 )
 
 func registerCurrentWatchCleanup(cleanupFn func()) {
-	if executingWatch != nil && cleanupFn != nil {
-		executingWatch.cleanupFn = cleanupFn
+	if cleanupFn == nil {
+		return
+	}
+	w := executingWatch
+	if w == nil {
+		panic("signals: onCleanup can only be called synchronously during Watch or Effect execution")
+	}
+	if w.hasFlag(flagDisposed) {
+		prev := setActiveConsumer(nil)
+		defer setActiveConsumer(prev)
+		cleanupFn()
+		return
+	}
+	if w.cleanupFn == nil {
+		w.cleanupFn = cleanupFn
+		return
+	}
+	prevCleanup := w.cleanupFn
+	w.cleanupFn = func() {
+		defer cleanupFn()
+		prevCleanup()
 	}
 }
 
@@ -109,6 +128,9 @@ func CreateWatch(
 	schedule func(w *Watch),
 	allowSignalWrites bool,
 ) *Watch {
+	if fn == nil {
+		panic("signals: CreateWatch fn cannot be nil")
+	}
 	checkGoroutine("CreateWatch", "")
 	w := &Watch{}
 	w.initWatch(fn, schedule, allowSignalWrites, "")
@@ -232,6 +254,9 @@ func (e *EffectRef) Destroy() {
 // Effect creates and runs a reactive side-effect that automatically re-executes whenever
 // signals read inside fn change. Signal writes are allowed inside Effect.
 func Effect(fn func(onCleanup CleanupRegisterFn), options ...EffectOptions) *EffectRef {
+	if fn == nil {
+		panic("signals: Effect fn cannot be nil")
+	}
 	var opts EffectOptions
 	if len(options) > 0 {
 		opts = options[0]
@@ -298,11 +323,15 @@ func invokeCustomScheduler(sched func(flush func())) {
 	panicked = false
 }
 
+func hasPendingWork() bool {
+	return scheduled || hasInbox.Load() || len(effectActive) > 0
+}
+
 func flushIfUnscheduled() {
 	if batchDepth > 0 {
 		return
 	}
-	if !scheduled && !hasInbox.Load() && len(effectActive) == 0 {
+	if !hasPendingWork() {
 		return
 	}
 	if customScheduler != nil {
@@ -328,18 +357,26 @@ func SetScheduler(onSchedule func(flush func())) (prev func(flush func())) {
 	asyncScheduler = onSchedule
 	inboxMu.Unlock()
 	dispatchPending.Store(false)
+	if onSchedule != nil && !flushing && batchDepth == 0 && hasPendingWork() {
+		if dispatchPending.CompareAndSwap(false, true) {
+			invokeCustomScheduler(onSchedule)
+		}
+	}
 	return prev
 }
 
 // Batch coalesces multiple signal writes into a single flush cycle at the end of the outermost Batch.
 func Batch(fn func()) {
+	if fn == nil {
+		panic("signals: Batch fn cannot be nil")
+	}
 	enterGoroutine("Batch", "")
 	defer leaveGoroutine()
 
 	batchDepth++
 	defer func() {
 		batchDepth--
-		if batchDepth == 0 && batchDirty {
+		if batchDepth == 0 && (batchDirty || hasInbox.Load()) {
 			batchDirty = false
 			flushIfUnscheduled()
 		}
@@ -427,15 +464,21 @@ func Flush() {
 	if flushing {
 		return
 	}
-	if !scheduled && !hasInbox.Load() && len(effectActive) == 0 {
+	if !hasPendingWork() {
 		dispatchPending.Store(false)
 		return
 	}
 
 	flushing = true
+	loopExceeded := false
 	dispatchPending.Store(false)
 	defer func() {
 		flushing = false
+		if !loopExceeded && customScheduler != nil && batchDepth == 0 && hasPendingWork() {
+			if dispatchPending.CompareAndSwap(false, true) {
+				invokeCustomScheduler(customScheduler)
+			}
+		}
 	}()
 
 	iterations := 0
@@ -444,13 +487,14 @@ func Flush() {
 			drainInbox()
 		}
 
-		if !scheduled && !hasInbox.Load() && len(effectActive) == 0 {
+		if !hasPendingWork() {
 			break
 		}
 
 		scheduled = false
 		iterations++
 		if iterations > maxFlushIterations {
+			loopExceeded = true
 			panic(errors.New("signals: possible infinite effect update loop detected"))
 		}
 
