@@ -5,21 +5,21 @@ package main
 import (
 	"syscall/js"
 
-	"github.com/AnatoleLucet/sig"
+	"github.com/loom-go/signals"
 )
 
 func main() {
 	doc := js.Global().Get("document")
 
-	count := sig.NewSignal(0)
+	count := signals.NewSignal(0)
 
-	sig.NewEffect(func() {
-		doc.Call("getElementById", "count").Set("textContent", count.Read())
+	signals.Effect(func(_ signals.CleanupRegisterFn) {
+		doc.Call("getElementById", "count").Set("textContent", count.Get())
 	})
 
 	doc.Call("getElementById", "btn").Call("addEventListener", "click",
 		js.FuncOf(func(this js.Value, args []js.Value) any {
-			count.Write(count.Read() + 1)
+			count.Set(count.Get() + 1)
 			return nil
 		}))
 

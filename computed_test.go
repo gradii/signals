@@ -1,0 +1,387 @@
+package signals
+
+import (
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+// Ported from Angular packages/core/test/signals/computed_spec.ts
+func TestComputed(t *testing.T) {
+	t.Run("should create computed and cache until dependency changes", func(t *testing.T) {
+		counter := NewSignal(0)
+
+		computedRunCount := 0
+		double := NewComputed(func() string {
+			computedRunCount++
+			return fmt.Sprintf("%d:%d", counter.Get()*2, computedRunCount)
+		})
+
+		assert.Equal(t, "0:1", double.Get())
+
+		counter.Set(1)
+		assert.Equal(t, "2:2", double.Get())
+		assert.Equal(t, "2:2", double.Get())
+
+		counter.Set(2)
+		assert.Equal(t, "4:3", double.Get())
+		assert.Equal(t, "4:3", double.Get())
+	})
+
+	t.Run("should be purely lazy and not evaluate until first Get", func(t *testing.T) {
+		counter := NewSignal(0)
+		runs := 0
+		double := NewComputed(func() int {
+			runs++
+			return counter.Get() * 2
+		})
+
+		assert.Equal(t, 0, runs)
+		counter.Set(5)
+		assert.Equal(t, 0, runs)
+		assert.Equal(t, 10, double.Get())
+		assert.Equal(t, 1, runs)
+	})
+
+	t.Run("should not re-compute if there are no dependencies", func(t *testing.T) {
+		tick := 0
+		c := NewComputed(func() int {
+			tick++
+			return tick
+		})
+
+		assert.Equal(t, 1, c.Get())
+		assert.Equal(t, 1, c.Get())
+	})
+
+	t.Run("should not re-compute if dependency is a primitive signal and value did not change", func(t *testing.T) {
+		counter := NewSignal(0)
+
+		computedRunCount := 0
+		double := NewComputed(func() string {
+			computedRunCount++
+			return fmt.Sprintf("%d:%d", counter.Get()*2, computedRunCount)
+		})
+
+		assert.Equal(t, "0:1", double.Get())
+
+		counter.Set(0)
+		assert.Equal(t, "0:1", double.Get())
+	})
+
+	t.Run("should chain computed", func(t *testing.T) {
+		name := NewSignal("abc")
+		reverse := NewComputed(func() string {
+			runes := []rune(name.Get())
+			for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
+				runes[i], runes[j] = runes[j], runes[i]
+			}
+			return string(runes)
+		})
+		upper := NewComputed(func() string {
+			return strings.ToUpper(reverse.Get())
+		})
+
+		assert.Equal(t, "CBA", upper.Get())
+
+		name.Set("foo")
+		assert.Equal(t, "OOF", upper.Get())
+	})
+
+	t.Run("should evaluate computed only when subscribing computed is evaluated", func(t *testing.T) {
+		name := NewSignal("john")
+		age := NewSignal(0)
+		show := NewSignal(true)
+
+		computeCount := 0
+		displayName := NewComputed(func() string {
+			computeCount++
+			return fmt.Sprintf("%s:%d", name.Get(), computeCount)
+		})
+		label := NewComputed(func() string {
+			if show.Get() {
+				return fmt.Sprintf("%s aged %d", displayName.Get(), age.Get())
+			}
+			return "anonymous"
+		})
+
+		assert.Equal(t, "john:1 aged 0", label.Get())
+
+		age.Set(1)
+		assert.Equal(t, "john:1 aged 1", label.Get())
+
+		show.Set(false)
+		assert.Equal(t, "anonymous", label.Get())
+
+		name.Set("bob")
+		assert.Equal(t, "anonymous", label.Get())
+		assert.Equal(t, 1, computeCount)
+
+		age.Set(2)
+		assert.Equal(t, "anonymous", label.Get())
+
+		show.Set(true)
+		assert.Equal(t, "bob:2 aged 2", label.Get())
+		assert.Equal(t, 2, computeCount)
+	})
+
+	t.Run("should detect simple computation cycles", func(t *testing.T) {
+		var a *Computed[int]
+		a = NewComputed(func() int { return a.Get() })
+
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() {
+			_ = a.Get()
+		})
+	})
+
+	t.Run("should detect deep computation cycles", func(t *testing.T) {
+		var a, b, c, d *Computed[int]
+		a = NewComputed(func() int { return b.Get() })
+		b = NewComputed(func() int { return c.Get() })
+		c = NewComputed(func() int { return d.Get() })
+		d = NewComputed(func() int { return a.Get() })
+
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() {
+			_ = a.Get()
+		})
+	})
+
+	t.Run("should not allow a computed signal to become dirty while an upstream computation is running", func(t *testing.T) {
+		s := NewSignal(0)
+		var c *Computed[string]
+		d := NewComputed(func() int {
+			val := s.Get()
+			if val > 0 {
+				s.Set(10)
+			}
+			return val
+		})
+		c = NewComputed(func() string {
+			if d.Get() > 0 {
+				return "nonzero"
+			}
+			return "zero"
+		})
+
+		assert.Equal(t, "zero", c.Get())
+		s.Set(1)
+		assert.Panics(t, func() {
+			_ = c.Get()
+		})
+	})
+
+	t.Run("should allow signal creation within computed, but disallow writes to signals", func(t *testing.T) {
+		create := NewComputed(func() int {
+			local := NewSignal(1)
+			return local.Get()
+		})
+		assert.Equal(t, 1, create.Get())
+
+		source := NewSignal(0)
+		illegalWrite := NewComputed(func() int {
+			source.Set(1)
+			return 42
+		})
+		assert.Panics(t, func() {
+			_ = illegalWrite.Get()
+		})
+		assert.Equal(t, 0, source.Get())
+
+		illegalUpdate := NewComputed(func() int {
+			source.Update(func(v int) int { return v + 1 })
+			return 42
+		})
+		assert.Panics(t, func() {
+			_ = illegalUpdate.Get()
+		})
+		assert.Equal(t, 0, source.Get())
+	})
+
+	t.Run("should not mark dirty computed signals that are dirty already", func(t *testing.T) {
+		scheduleCount := 0
+		prev := SetScheduler(func(_ func()) {
+			scheduleCount++
+		})
+		defer SetScheduler(prev)
+
+		source := NewSignal("a")
+		derived := NewComputed(func() string { return strings.ToUpper(source.Get()) })
+
+		var log string
+		w := CreateWatch(
+			func(_ CleanupRegisterFn) { log += derived.Get() },
+			func(_ *Watch) { scheduleCount++ },
+			false,
+		)
+		defer w.Destroy()
+		w.Run()
+		assert.Equal(t, "A", log)
+		assert.Equal(t, 0, scheduleCount)
+
+		source.Set("b")
+		assert.Equal(t, 1, scheduleCount)
+
+		// Already dirty -> short-circuits without re-notifying w.
+		source.Set("c")
+		assert.Equal(t, 1, scheduleCount)
+
+		w.Run()
+		assert.Equal(t, "AC", log)
+
+		source.Set("d")
+		assert.Equal(t, 2, scheduleCount)
+	})
+
+	t.Run("should accept custom equality function and preserve old value when considered equal", func(t *testing.T) {
+		counter := NewSignal(0)
+		isApproximateEqual := func(a, b int) bool {
+			return math.Abs(float64(a-b)) <= 1
+		}
+
+		lessPrecise := NewComputed(func() int { return counter.Get() }, SignalOptions[int]{
+			Equal: isApproximateEqual,
+		})
+		derivedRuns := 0
+		derived := NewComputed(func() string {
+			derivedRuns++
+			return fmt.Sprintf("%d:%d", lessPrecise.Get(), derivedRuns)
+		})
+
+		assert.Equal(t, "0:1", derived.Get())
+
+		counter.Set(1)
+		assert.Equal(t, "0:1", derived.Get())
+
+		counter.Set(2)
+		assert.Equal(t, "2:2", derived.Get())
+
+		counter.Set(3)
+		assert.Equal(t, "2:2", derived.Get())
+
+		counter.Set(4)
+		assert.Equal(t, "4:3", derived.Get())
+	})
+
+	t.Run("should format String() with DebugName", func(t *testing.T) {
+		s := NewSignal(1)
+		d1 := NewComputed(func() int { return s.Get() * 2 })
+		assert.Equal(t, "[Computed: 2]", d1.String())
+
+		d2 := NewComputed(func() int { return s.Get() * 2 }, SignalOptions[int]{DebugName: "double"})
+		assert.Equal(t, "double", d2.debugName)
+		assert.Equal(t, "[Computed (double): 2]", d2.String())
+	})
+
+	t.Run("should cache exceptions thrown during computed evaluation until dependency changes", func(t *testing.T) {
+		toggle := NewSignal(false)
+		val := NewSignal("KO")
+		runs := 0
+		c := NewComputed(func() string {
+			runs++
+			if !toggle.Get() {
+				panic(val.Get())
+			}
+			return "OK"
+		})
+
+		assert.PanicsWithValue(t, "KO", func() { _ = c.Get() })
+		assert.Equal(t, 1, runs)
+
+		// Cached panic re-thrown without re-running computation!
+		assert.PanicsWithValue(t, "KO", func() { _ = c.Get() })
+		assert.Equal(t, 1, runs)
+
+		val.Set("KO2")
+		assert.PanicsWithValue(t, "KO2", func() { _ = c.Get() })
+		assert.Equal(t, 2, runs)
+
+		toggle.Set(true)
+		assert.Equal(t, "OK", c.Get())
+		assert.Equal(t, 3, runs)
+	})
+
+	t.Run("should update dependencies of computed when dependencies throw", func(t *testing.T) {
+		ok := NewSignal(false)
+		dep := NewComputed(func() string {
+			if !ok.Get() {
+				panic("KO")
+			}
+			return "OK"
+		})
+		c := NewComputed(func() string { return dep.Get() })
+
+		assert.PanicsWithValue(t, "KO", func() { _ = c.Get() })
+
+		ok.Set(true)
+		assert.Equal(t, "OK", c.Get())
+
+		ok.Set(false)
+		assert.PanicsWithValue(t, "KO", func() { _ = c.Get() })
+	})
+
+	t.Run("should not track dependencies read inside Equal function", func(t *testing.T) {
+		value := NewSignal(1)
+		equalEpsilon := NewSignal(1)
+
+		symbolRuns := 0
+		symbol := NewComputed(func() int {
+			symbolRuns++
+			return value.Get()
+		}, SignalOptions[int]{
+			Equal: func(a, b int) bool {
+				return math.Abs(float64(a-b)) <= float64(equalEpsilon.Get())
+			},
+		})
+
+		downstreamRuns := 0
+		downstream := NewComputed(func() int {
+			downstreamRuns++
+			return symbol.Get()
+		})
+
+		assert.Equal(t, 1, downstream.Get())
+		assert.Equal(t, 1, symbolRuns)
+		assert.Equal(t, 1, downstreamRuns)
+
+		value.Set(2)
+		assert.Equal(t, 1, downstream.Get())
+		assert.Equal(t, 2, symbolRuns)
+		assert.Equal(t, 1, downstreamRuns)
+
+		equalEpsilon.Set(0)
+		assert.Equal(t, 1, downstream.Get())
+		assert.Equal(t, 2, symbolRuns)
+		assert.Equal(t, 1, downstreamRuns)
+
+		value.Set(3)
+		assert.Equal(t, 3, downstream.Get())
+		assert.Equal(t, 3, symbolRuns)
+		assert.Equal(t, 2, downstreamRuns)
+	})
+
+	t.Run("should cache error thrown by Equal and recover when upstream changes", func(t *testing.T) {
+		shouldThrow := true
+		source := NewSignal(0)
+		Flip := NewComputed(func() int { return source.Get() }, SignalOptions[int]{
+			Equal: func(_, _ int) bool {
+				if shouldThrow {
+					panic("equal error")
+				}
+				return false
+			},
+		})
+
+		assert.Equal(t, 0, Flip.Get())
+
+		source.Set(1)
+		assert.PanicsWithValue(t, "equal error", func() { _ = Flip.Get() })
+		assert.PanicsWithValue(t, "equal error", func() { _ = Flip.Get() })
+
+		shouldThrow = false
+		source.Set(2)
+		assert.Equal(t, 2, Flip.Get())
+	})
+}

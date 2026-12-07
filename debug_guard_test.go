@@ -1,0 +1,119 @@
+//go:build race || sigdebug
+
+package signals
+
+import (
+	"context"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDebugCrossGoroutineGuard(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("skipping multi-goroutine violation tests on single-threaded wasm")
+	}
+
+	t.Run("BindGoroutine forbids direct Get, direct Set, and direct Flush from another goroutine while allowing ScheduleAsync", func(t *testing.T) {
+		BindGoroutine()
+		defer UnbindGoroutine()
+
+		hp := NewSignal(100, SignalOptions[int]{DebugName: "playerHP"})
+
+		// 1. Illegal direct Get() from another goroutine
+		var readErr any
+		doneRead := make(chan struct{})
+		go func() {
+			defer close(doneRead)
+			defer func() { readErr = recover() }()
+			_ = hp.Get()
+		}()
+		<-doneRead
+		crossRead, ok := readErr.(*CrossGoroutineError)
+		require.True(t, ok, "expected *CrossGoroutineError on cross-goroutine Get(), got %T", readErr)
+		assert.Equal(t, "playerHP", crossRead.DebugName)
+
+		// 2. Illegal direct Set() from another goroutine
+		var writeErr any
+		doneWrite := make(chan struct{})
+		go func() {
+			defer close(doneWrite)
+			defer func() { writeErr = recover() }()
+			hp.Set(200)
+		}()
+		<-doneWrite
+		crossWrite, ok := writeErr.(*CrossGoroutineError)
+		require.True(t, ok, "expected *CrossGoroutineError on cross-goroutine Set(), got %T", writeErr)
+		assert.Equal(t, "playerHP", crossWrite.DebugName)
+		assert.Equal(t, 100, hp.Get(), "rejected cross-goroutine Set must not mutate signal")
+
+		// 3. Illegal direct Flush() from another goroutine
+		var flushErr any
+		doneFlush := make(chan struct{})
+		go func() {
+			defer close(doneFlush)
+			defer func() { flushErr = recover() }()
+			Flush()
+		}()
+		<-doneFlush
+		_, ok = flushErr.(*CrossGoroutineError)
+		require.True(t, ok, "expected *CrossGoroutineError on cross-goroutine Flush(), got %T", flushErr)
+
+		// 4. Legal write via ScheduleAsync + main-goroutine Flush()
+		doneAsync := make(chan struct{})
+		go func() {
+			defer close(doneAsync)
+			ScheduleAsync(func() {
+				hp.Set(250)
+			})
+		}()
+		<-doneAsync
+		Flush()
+		assert.Equal(t, 250, hp.Get())
+	})
+
+	t.Run("panics with CrossGoroutineError when Resource background loader reads or writes any Signal", func(t *testing.T) {
+		wakeCh := make(chan struct{}, 1)
+		prev := SetScheduler(func(_ func()) {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		})
+		defer SetScheduler(prev)
+
+		illegalTarget := NewSignal(0, SignalOptions[int]{DebugName: "globalScore"})
+		param := NewSignal(1)
+
+		res := NewResource(
+			param.Get,
+			func(ctx context.Context, p int) (int, error) {
+				// Illegal direct read/write inside background Resource loader!
+				_ = illegalTarget.Get()
+				return p, nil
+			},
+		)
+		defer res.Destroy()
+
+		select {
+		case <-wakeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background loader to post fatal cross-goroutine error")
+		}
+
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			Flush()
+		}()
+
+		crossErr, ok := caught.(*CrossGoroutineError)
+		require.True(t, ok, "expected *CrossGoroutineError on Flush(), got %T (%v)", caught, caught)
+		assert.True(t, crossErr.InLoader)
+		assert.Equal(t, "globalScore", crossErr.DebugName)
+		assert.Contains(t, crossErr.Error(), "Resource background loader")
+	})
+}

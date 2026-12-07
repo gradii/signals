@@ -1,0 +1,304 @@
+package signals
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+// Ported from Angular packages/core/test/signals/linked_signal_spec.ts
+func TestLinkedSignal(t *testing.T) {
+	t.Run("should conform to writable signals contract (WithPrev and shorthand)", func(t *testing.T) {
+		src := NewSignal("foo")
+		firstLetter := NewLinkedSignalWithPrev(src.Get, func(s string, _ *LinkedPrevious[string, string]) string {
+			return s[:1]
+		})
+
+		firstLetter.Set("a")
+		assert.Equal(t, "a", firstLetter.Get())
+
+		firstLetter.Update(func(string) string { return "b" })
+		assert.Equal(t, "b", firstLetter.Get())
+
+		readonly := firstLetter.AsReadonly()
+		assert.Equal(t, "b", readonly.Get())
+
+		short := NewLinkedSignal(func() string { return src.Get()[:1] })
+		short.Set("x")
+		assert.Equal(t, "x", short.Get())
+		short.Update(func(string) string { return "y" })
+		assert.Equal(t, "y", short.Get())
+		assert.Equal(t, "y", short.AsReadonly().Get())
+	})
+
+	t.Run("should expose initial value calculated from source and reset when source changes", func(t *testing.T) {
+		src := NewSignal("foo")
+		firstLetter := NewLinkedSignal(func() string { return src.Get()[:1] })
+
+		assert.Equal(t, "f", firstLetter.Get())
+
+		src.Set("bar")
+		assert.Equal(t, "b", firstLetter.Get())
+	})
+
+	t.Run("should reset overridden state when upstream dependencies change", func(t *testing.T) {
+		options := NewSignal([]string{"apple", "banana", "fig"})
+		choice := NewLinkedSignal(func() string { return options.Get()[0] })
+
+		assert.Equal(t, "apple", choice.Get())
+
+		choice.Set("banana")
+		assert.Equal(t, "banana", choice.Get())
+
+		options.Set([]string{"kiwi", "melon"})
+		assert.Equal(t, "kiwi", choice.Get())
+	})
+
+	t.Run("should NOT pull upstream if overridden before first Get until source subsequently changes", func(t *testing.T) {
+		options := NewSignal([]string{"apple", "banana", "fig"})
+		choice := NewLinkedSignal(func() string { return options.Get()[0] })
+
+		choice.Set("banana")
+		assert.Equal(t, "banana", choice.Get())
+
+		options.Set([]string{"kiwi", "melon"})
+		assert.Equal(t, "kiwi", choice.Get())
+	})
+
+	t.Run("should keep manually set value if written AFTER source change before reading", func(t *testing.T) {
+		options := NewSignal([]string{"apple", "banana", "fig"})
+		choice := NewLinkedSignal(func() string { return options.Get()[0] })
+
+		assert.Equal(t, "apple", choice.Get())
+
+		options.Set([]string{"peach", "kiwi", "melon"})
+		choice.Set("kiwi")
+		assert.Equal(t, "kiwi", choice.Get())
+	})
+
+	t.Run("should provide previous source and value to computation when available", func(t *testing.T) {
+		options := NewSignal([]string{"apple", "banana", "fig"})
+		var seenPrev []*LinkedPrevious[[]string, string]
+
+		choice := NewLinkedSignalWithPrev(
+			options.Get,
+			func(opts []string, prev *LinkedPrevious[[]string, string]) string {
+				if prev == nil {
+					seenPrev = append(seenPrev, nil)
+					return opts[0]
+				}
+				cp := *prev
+				seenPrev = append(seenPrev, &cp)
+				if slices.Contains(opts, prev.Value) {
+					return prev.Value
+				}
+				return opts[0]
+			},
+		)
+
+		assert.Equal(t, "apple", choice.Get())
+		assert.Len(t, seenPrev, 1)
+		assert.Nil(t, seenPrev[0])
+
+		choice.Set("banana")
+		assert.Equal(t, "banana", choice.Get())
+
+		options.Set([]string{"fig", "banana", "peach"})
+		assert.Equal(t, "banana", choice.Get())
+		assert.Len(t, seenPrev, 2)
+		assert.Equal(t, []string{"apple", "banana", "fig"}, seenPrev[1].Source)
+		assert.Equal(t, "banana", seenPrev[1].Value)
+
+		options.Set([]string{"kiwi", "melon"})
+		assert.Equal(t, "kiwi", choice.Get())
+		assert.Len(t, seenPrev, 3)
+		assert.Equal(t, []string{"fig", "banana", "peach"}, seenPrev[2].Source)
+		assert.Equal(t, "banana", seenPrev[2].Value)
+	})
+
+	t.Run("should track reactive reads inside computation in addition to source", func(t *testing.T) {
+		options := NewSignal([]string{"apple", "banana", "fig"})
+		idx := NewSignal(0)
+
+		choice := NewLinkedSignalWithPrev(
+			options.Get,
+			func(opts []string, _ *LinkedPrevious[[]string, string]) string {
+				return opts[idx.Get()]
+			},
+		)
+
+		assert.Equal(t, "apple", choice.Get())
+
+		idx.Set(2)
+		assert.Equal(t, "fig", choice.Get())
+
+		choice.Set("banana")
+		assert.Equal(t, "banana", choice.Get())
+
+		idx.Set(1)
+		assert.Equal(t, "banana", choice.Get())
+
+		idx.Set(0)
+		assert.Equal(t, "apple", choice.Get())
+	})
+
+	t.Run("should work with and without live Effect consumers on manual Set and Update", func(t *testing.T) {
+		for _, withLiveEffect := range []bool{false, true} {
+			var prevSched func(func())
+			if withLiveEffect {
+				prevSched = SetScheduler(func(func()) {})
+			}
+
+			counter := NewSignal(0)
+			options := NewSignal([]string{"apple", "banana", "fig"})
+			choice := NewLinkedSignal(func() string { return options.Get()[0] })
+			assert.Equal(t, "apple", choice.Get())
+
+			var ref *EffectRef
+			if withLiveEffect {
+				ref = Effect(func(_ CleanupRegisterFn) { _ = choice.Get() })
+			}
+
+			options.Set([]string{"peach", "kiwi", "melon"})
+			counter.Set(1)
+			choice.Set("kiwi")
+			assert.Equal(t, "kiwi", choice.Get())
+
+			options.Set([]string{"A", "B", "C"})
+			counter.Set(2)
+			choice.Update(func(prev string) string { return strings.ToLower(prev) })
+			assert.Equal(t, "a", choice.Get())
+
+			if ref != nil {
+				ref.Destroy()
+				SetScheduler(prevSched)
+			}
+		}
+	})
+
+	t.Run("should support custom Equal and DebugName", func(t *testing.T) {
+		src := NewSignal(0)
+		approx := NewLinkedSignal(
+			func() int { return src.Get() },
+			LinkedSignalOptions[int]{
+				Equal: func(a, b int) bool {
+					return math.Abs(float64(a-b)) <= 1
+				},
+				DebugName: "approx",
+			},
+		)
+
+		reads := 0
+		downstream := NewComputed(func() string {
+			reads++
+			return fmt.Sprintf("%d:%d", approx.Get(), reads)
+		})
+
+		assert.Equal(t, "0:1", downstream.Get())
+		assert.Equal(t, "[LinkedSignal (approx): 0]", approx.String())
+
+		src.Set(1)
+		assert.Equal(t, "0:1", downstream.Get())
+
+		approx.Set(1)
+		assert.Equal(t, "0:1", downstream.Get())
+
+		approx.Set(5)
+		assert.Equal(t, "5:2", downstream.Get())
+	})
+
+	t.Run("should cache errors, disallow Update while errored, allow Set override, and pass nil prev after error", func(t *testing.T) {
+		shouldFail := NewSignal(true)
+		src := NewSignal("apple")
+		var seenPrev []*LinkedPrevious[string, string]
+
+		linked := NewLinkedSignalWithPrev(
+			func() string {
+				if shouldFail.Get() {
+					panic("source failed")
+				}
+				return src.Get()
+			},
+			func(s string, prev *LinkedPrevious[string, string]) string {
+				if prev == nil {
+					seenPrev = append(seenPrev, nil)
+				} else {
+					cp := *prev
+					seenPrev = append(seenPrev, &cp)
+				}
+				return strings.ToUpper(s)
+			},
+		)
+
+		assert.PanicsWithValue(t, "source failed", func() { _ = linked.Get() })
+		assert.PanicsWithValue(t, "source failed", func() {
+			linked.Update(func(v string) string { return v + "!" })
+		})
+
+		// Recovery via upstream change -> prev must be nil because previous attempt errored!
+		shouldFail.Set(false)
+		assert.Equal(t, "APPLE", linked.Get())
+		assert.Len(t, seenPrev, 1)
+		assert.Nil(t, seenPrev[0])
+
+		// Enter error state again, then recover via manual Set override!
+		shouldFail.Set(true)
+		assert.PanicsWithValue(t, "source failed", func() { _ = linked.Get() })
+
+		linked.Set("MANUAL")
+		assert.Equal(t, "MANUAL", linked.Get())
+
+		// Next upstream recovery sees MANUAL as prev.Value!
+		shouldFail.Set(false)
+		src.Set("pear")
+		assert.Equal(t, "PEAR", linked.Get())
+		assert.Len(t, seenPrev, 2)
+		assert.NotNil(t, seenPrev[1])
+		assert.Equal(t, "MANUAL", seenPrev[1].Value)
+	})
+
+	t.Run("should disallow writing to other signals inside source or computation", func(t *testing.T) {
+		ext := NewSignal(0)
+		bad := NewLinkedSignal(func() int {
+			ext.Set(99)
+			return 1
+		})
+		assert.Panics(t, func() { _ = bad.Get() })
+		assert.Equal(t, 0, ext.Get())
+	})
+
+	t.Run("should support custom Set interceptor routing writes or calling rawSet", func(t *testing.T) {
+		celsius := NewSignal(0.0)
+		fahrenheit := NewLinkedSignal(
+			func() float64 { return celsius.Get()*1.8 + 32 },
+			LinkedSignalOptions[float64]{
+				Set: func(newF float64, rawSet func(float64)) {
+					if newF < -459.67 {
+						rawSet(-459.67)
+						return
+					}
+					celsius.Set((newF - 32) / 1.8)
+				},
+			},
+		)
+
+		assert.InDelta(t, 32.0, fahrenheit.Get(), 1e-6)
+
+		fahrenheit.Set(212.0)
+		assert.InDelta(t, 100.0, celsius.Get(), 1e-6)
+		assert.InDelta(t, 212.0, fahrenheit.Get(), 1e-6)
+
+		fahrenheit.Update(func(f float64) float64 { return f - 180.0 })
+		assert.InDelta(t, 0.0, celsius.Get(), 1e-6)
+		assert.InDelta(t, 32.0, fahrenheit.Get(), 1e-6)
+
+		// Clamped local override via rawSet
+		fahrenheit.Set(-1000.0)
+		assert.InDelta(t, -459.67, fahrenheit.Get(), 1e-6)
+		assert.InDelta(t, 0.0, celsius.Get(), 1e-6)
+	})
+}

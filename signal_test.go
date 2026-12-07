@@ -1,0 +1,236 @@
+package signals
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+)
+
+// Ported from Angular packages/core/test/signals/signal_spec.ts + steady-state 0-alloc Vec3 pipeline tests.
+func TestSignals(t *testing.T) {
+	t.Run("should be a getter which reflects the set value", func(t *testing.T) {
+		state := NewSignal(false)
+		assert.False(t, state.Get())
+		state.Set(true)
+		assert.True(t, state.Get())
+	})
+
+	t.Run("should accept update function to set new value based on the previous one", func(t *testing.T) {
+		counter := NewSignal(0)
+		assert.Equal(t, 0, counter.Get())
+
+		counter.Update(func(c int) int { return c + 1 })
+		assert.Equal(t, 1, counter.Get())
+	})
+
+	t.Run("should not update signal when new value is equal to the previous one", func(t *testing.T) {
+		state := NewSignal("aaa", SignalOptions[string]{
+			Equal: func(a, b string) bool { return len(a) == len(b) },
+		})
+		assert.Equal(t, "aaa", state.Get())
+
+		state.Set("bbb")
+		assert.Equal(t, "aaa", state.Get())
+
+		state.Update(func(_ string) string { return "ccc" })
+		assert.Equal(t, "aaa", state.Get())
+
+		state.Set("dddd")
+		assert.Equal(t, "dddd", state.Get())
+	})
+
+	t.Run("should not propagate change when the new signal value is equal to the previous one", func(t *testing.T) {
+		state := NewSignal("aaa", SignalOptions[string]{
+			Equal: func(a, b string) bool { return len(a) == len(b) },
+		})
+		upper := NewComputed(func() string { return strings.ToUpper(state.Get()) })
+
+		assert.Equal(t, "AAA", upper.Get())
+
+		state.Set("bbb")
+		assert.Equal(t, "AAA", upper.Get())
+
+		state.Update(func(_ string) string { return "ccc" })
+		assert.Equal(t, "AAA", upper.Get())
+
+		state.Set("dddd")
+		assert.Equal(t, "DDDD", upper.Get())
+	})
+
+	t.Run("should consider objects non-equal with custom reference-like false Equal", func(t *testing.T) {
+		type box struct{ v int }
+		state := NewSignal(box{1}, SignalOptions[box]{
+			Equal: func(_, _ box) bool { return false },
+		})
+		computeCount := 0
+		derived := NewComputed(func() string {
+			computeCount++
+			return fmt.Sprintf("%d:%d", state.Get().v, computeCount)
+		})
+
+		assert.Equal(t, "1:1", derived.Get())
+
+		state.Set(box{1})
+		assert.Equal(t, "1:2", derived.Get())
+	})
+
+	t.Run("should allow converting writable signals to their readonly counterpart", func(t *testing.T) {
+		counter := NewSignal(0)
+		readOnly := counter.AsReadonly()
+
+		assert.Equal(t, 0, readOnly.Get())
+
+		counter.Set(1)
+		assert.Equal(t, 1, readOnly.Get())
+	})
+
+	t.Run("should format String() with and without DebugName", func(t *testing.T) {
+		s1 := NewSignal(false)
+		assert.Equal(t, "[Signal: false]", s1.String())
+
+		s2 := NewSignal(false, SignalOptions[bool]{DebugName: "state"})
+		assert.Equal(t, "state", s2.debugName)
+		assert.Equal(t, "[Signal (state): false]", s2.String())
+		assert.Equal(t, "[Signal (state): false]", s2.AsReadonly().String())
+	})
+
+	t.Run("epoch fast-path skips polling non-live computeds when no signals have been written", func(t *testing.T) {
+		source := NewSignal(0)
+		evenCalls := 0
+		even := NewComputed(func() bool {
+			evenCalls++
+			return source.Get()%2 == 0
+		})
+		indirection := NewComputed(func() bool { return even.Get() })
+
+		assert.True(t, indirection.Get())
+		assert.Equal(t, 1, evenCalls)
+
+		// Bump version directly without incrementing epoch: indirection must skip polling!
+		source.version++
+		assert.True(t, indirection.Get())
+		assert.Equal(t, 1, evenCalls)
+
+		// Now write to another signal so epoch advances -> indirection polls and sees version change.
+		other := NewSignal(0)
+		other.Set(1)
+		assert.True(t, indirection.Get())
+		assert.Equal(t, 2, evenCalls)
+	})
+
+	t.Run("struct and array containing interface with uncomparable slice payload do not panic", func(t *testing.T) {
+		type Box struct {
+			Label string
+			Data  any
+		}
+		s := NewSignal(Box{Label: "init", Data: []int{1, 2}})
+		updates := 0
+		c := NewComputed(func() [2]any {
+			updates++
+			b := s.Get()
+			return [2]any{b.Label, b.Data}
+		})
+		assert.Equal(t, "init", c.Get()[0])
+		assert.Equal(t, 1, updates)
+
+		assert.NotPanics(t, func() {
+			s.Set(Box{Label: "init", Data: []int{1, 2}})
+		})
+		_ = c.Get()
+		assert.Equal(t, 1, updates)
+
+		s.Set(Box{Label: "next", Data: []int{1, 2, 3}})
+		assert.Equal(t, "next", c.Get()[0])
+		assert.Equal(t, 2, updates)
+	})
+
+	t.Run("steady-state Vec3 Signal -> Computed -> Effect pipeline allocates 0 B/op and 0 allocs/op", func(t *testing.T) {
+		type Vec3 struct {
+			X, Y, Z float64
+		}
+
+		pos := NewSignal(Vec3{1, 2, 3})
+		scaled := NewComputed(func() Vec3 {
+			p := pos.Get()
+			return Vec3{p.X * 2, p.Y * 2, p.Z * 2}
+		})
+		var rendered Vec3
+		ref := Effect(func(_ CleanupRegisterFn) {
+			rendered = scaled.Get()
+		})
+		defer ref.Destroy()
+		assert.Equal(t, Vec3{2, 4, 6}, rendered)
+
+		// Warm up 1 update so double-buffered effectSpare slice is initialized.
+		pos.Set(Vec3{2, 3, 4})
+		assert.Equal(t, Vec3{4, 6, 8}, rendered)
+
+		step := 10.0
+		allocs := testing.AllocsPerRun(500, func() {
+			step += 1.0
+			pos.Set(Vec3{step, step + 1, step + 2})
+		})
+		assert.Equal(t, 0.0, allocs, "steady-state Vec3 reactive pipeline must be 0 allocs/op")
+		assert.Equal(t, Vec3{step * 2, (step + 1) * 2, (step + 2) * 2}, rendered)
+	})
+}
+
+func BenchmarkZeroAllocVec3Pipeline(b *testing.B) {
+	type Vec3 struct {
+		X, Y, Z float64
+	}
+
+	pos := NewSignal(Vec3{1, 2, 3})
+	scaled := NewComputed(func() Vec3 {
+		p := pos.Get()
+		return Vec3{p.X * 2, p.Y * 2, p.Z * 2}
+	})
+	var sink Vec3
+	ref := Effect(func(_ CleanupRegisterFn) {
+		sink = scaled.Get()
+	})
+	defer ref.Destroy()
+	pos.Set(Vec3{2, 3, 4})
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		f := float64(i)
+		pos.Set(Vec3{f, f + 1, f + 2})
+	}
+	_ = sink
+}
+
+func BenchmarkSignalSetAndComputedGet(b *testing.B) {
+	s := NewSignal(0)
+	c := NewComputed(func() int { return s.Get() * 2 })
+	_ = c.Get()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := range b.N {
+		s.Set(i)
+		_ = c.Get()
+	}
+}
+
+func BenchmarkCleanComputedGet(b *testing.B) {
+	s := NewSignal(21)
+	c := NewComputed(func() int { return s.Get() * 2 })
+	var sink int
+	ref := Effect(func(_ CleanupRegisterFn) {
+		sink = c.Get()
+	})
+	defer ref.Destroy()
+	_ = sink
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if c.Get() != 42 {
+			b.Fatal("unexpected value")
+		}
+	}
+}
