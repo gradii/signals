@@ -357,4 +357,58 @@ func TestLinkedSignal(t *testing.T) {
 		assert.Equal(t, "prod", ls.Get())
 		assert.False(t, gotNonNilPrev)
 	})
+
+	t.Run("custom Set interceptor runs untracked so caller Effect does not subscribe to helper signals", func(t *testing.T) {
+		base := NewSignal(0)
+		offset := NewSignal(10)
+		ls := NewLinkedSignal(
+			func() int { return base.Get() },
+			LinkedSignalOptions[int]{
+				Set: func(v int, rawSet func(int)) {
+					assert.Panics(t, func() { OnCleanup(func() {}) })
+					rawSet(v + offset.Get())
+				},
+			},
+		)
+
+		trigger := NewSignal(1)
+		effectRuns := 0
+		ref := Effect(func() {
+			effectRuns++
+			ls.Set(trigger.Get())
+		})
+		defer ref.Destroy()
+		assert.Equal(t, 1, effectRuns)
+		assert.Equal(t, 11, ls.Get())
+
+		// Changing offset read inside customSet must NOT re-trigger the caller Effect!
+		offset.Set(100)
+		assert.Equal(t, 1, effectRuns)
+	})
+
+	t.Run("LinkedSignal.Update untracks self-read while tracking external signals read inside updater", func(t *testing.T) {
+		src := NewSignal("s2")
+		ls := NewLinkedSignal(func() string {
+			return "val:" + src.Get()
+		})
+
+		suffix := NewSignal("!")
+		runs := 0
+		ref := Effect(func() {
+			runs++
+			ls.Update(func(cur string) string {
+				return cur + suffix.Get()
+			})
+		})
+		defer ref.Destroy()
+		assert.Equal(t, 1, runs)
+		assert.Equal(t, "val:s2!", ls.Get())
+
+		ls.Set("override")
+		assert.Equal(t, 1, runs)
+
+		suffix.Set("?")
+		assert.Equal(t, 2, runs)
+		assert.Equal(t, "override?", ls.Get())
+	})
 }

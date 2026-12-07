@@ -14,9 +14,12 @@ const (
 	flagAlwaysLive  nodeFlags = 1 << 5
 	flagComparable  nodeFlags = 1 << 6
 	flagInQueue     nodeFlags = 1 << 7
-	flagRecomputing nodeFlags = 1 << 8
-	flagIsConsumer  nodeFlags = 1 << 9
-	flagPolling     nodeFlags = 1 << 10
+	flagRecomputing  nodeFlags = 1 << 8
+	flagIsConsumer   nodeFlags = 1 << 9
+	flagPolling      nodeFlags = 1 << 10
+	flagCycleErrored nodeFlags = 1 << 11
+	flagMustPoll     nodeFlags = 1 << 12
+	flagManualNotify nodeFlags = 1 << 13
 )
 
 type valueState uint8
@@ -28,7 +31,10 @@ const (
 	stateErrored
 )
 
-const inlineLinkPoolSize = 2
+const (
+	inlineLinkPoolSize = 2
+	cyclePanicMsg      = "signals: Detected cycle in computations."
+)
 
 var (
 	activeConsumer      *consumerNode
@@ -43,11 +49,32 @@ func setActiveConsumer(next *consumerNode) *consumerNode {
 	return prev
 }
 
+// pauseReactiveContext clears both activeConsumer (dependency tracking) and executingWatch
+// (package-level OnCleanup scope). Unlike Untrack/UntrackDo—which intentionally keep
+// executingWatch active so OnCleanup works inside UntrackDo blocks within an Effect—node-level
+// callbacks (EqualFn, LinkedSignalOptions.Set, DestroyRef, SetScheduler, drainInbox, cleanups)
+// must disable both so they neither leak dependencies nor hijack a caller Effect's OnCleanup.
+func pauseReactiveContext() (*consumerNode, *Watch) {
+	prevConsumer := activeConsumer
+	prevWatch := executingWatch
+	activeConsumer = nil
+	executingWatch = nil
+	return prevConsumer, prevWatch
+}
+
+func resumeReactiveContext(prevConsumer *consumerNode, prevWatch *Watch) {
+	executingWatch = prevWatch
+	activeConsumer = prevConsumer
+}
+
 func producerUpdatesAllowed() bool {
 	return inComputedDepth == 0 && (activeConsumer == nil || activeConsumer.hasFlag(flagAllowWrites))
 }
 
 func assertWritesAllowed() {
+	if inNotificationPhase {
+		panic("signals: cannot write to signals during notification phase")
+	}
 	if !producerUpdatesAllowed() {
 		panic("signals: cannot write to signals within a computed derivation")
 	}
@@ -145,7 +172,7 @@ func (c *consumerNode) isLive() bool {
 }
 
 func (c *consumerNode) markClean() {
-	c.removeFlag(flagDirty)
+	c.removeFlag(flagDirty | flagMustPoll)
 	c.lastCleanEpoch = graphEpoch
 }
 
@@ -233,7 +260,7 @@ func producerAccessed(p *producerNode) {
 		return
 	}
 	if p.asConsumer() == consumer {
-		panic("signals: Detected cycle in computations.")
+		panic(cyclePanicMsg)
 	}
 	if consumer.hasFlag(flagDisposed) {
 		return
@@ -283,21 +310,24 @@ func producerAccessed(p *producerNode) {
 }
 
 func producerUpdateValueVersion(c *consumerNode) {
+	if inNotificationPhase {
+		panic("signals: cannot read signals during notification phase")
+	}
 	if c.hasFlag(flagDisposed) {
 		return
 	}
 
-	if c.flags&(flagDirty|flagUnset) == 0 {
-		if c.flags&flagLive != 0 || c.lastCleanEpoch == graphEpoch {
+	if c.flags&(flagDirty|flagUnset|flagMustPoll) == 0 {
+		if (c.flags&flagLive != 0 && c.flags&flagCycleErrored == 0) || c.lastCleanEpoch == graphEpoch {
 			return
 		}
 	}
 
 	if c.hasFlag(flagPolling) {
-		panic("signals: Detected cycle in computations.")
+		panic(cyclePanicMsg)
 	}
 
-	if !c.hasFlag(flagUnset) && !consumerPollProducersForChange(c) {
+	if !c.hasFlag(flagUnset) && !c.hasFlag(flagCycleErrored) && !consumerPollProducersForChange(c) {
 		c.markClean()
 		return
 	}
@@ -308,23 +338,33 @@ func producerUpdateValueVersion(c *consumerNode) {
 
 func consumerPollProducersForChange(c *consumerNode) bool {
 	c.addFlag(flagPolling)
-	defer c.removeFlag(flagPolling)
+	completed := false
+	defer func() {
+		c.removeFlag(flagPolling)
+		if !completed && !c.hasFlag(flagAlwaysLive) {
+			c.addFlag(flagMustPoll)
+			c.removeFlag(flagDirty)
+		}
+	}()
 
 	for link := c.producersHead; link != nil; link = link.nextDep {
 		prod := link.dep
 		seenVersion := link.depVersion
 
 		if seenVersion != prod.version {
+			completed = true
 			return true
 		}
 
 		if up := prod.asConsumer(); up != nil {
 			producerUpdateValueVersion(up)
 			if seenVersion != prod.version {
+				completed = true
 				return true
 			}
 		}
 	}
+	completed = true
 	return false
 }
 

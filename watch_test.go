@@ -3,6 +3,7 @@ package signals
 import (
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -577,5 +578,480 @@ func TestWatchAndEffects(t *testing.T) {
 		assert.Panics(t, func() { Batch(nil) })
 		assert.Panics(t, func() { _ = Untrack[int](nil) })
 		assert.Panics(t, func() { UntrackDo(nil) })
+	})
+
+	t.Run("Flush panics during notification phase, DestroyRef isolates parent Effect tracking, and Watch.Run blocks re-entrancy", func(t *testing.T) {
+		// 1. Calling Flush() inside CreateWatch schedule hook panics before draining inbox.
+		prevSched := SetScheduler(func(func()) {})
+		inboxRan := false
+		ScheduleAsync(func() { inboxRan = true })
+		s := NewSignal(0)
+		w := CreateWatch(
+			func() { _ = s.Get() },
+			func(_ *Watch) {
+				assert.Panics(t, func() { Flush() })
+				assert.False(t, inboxRan, "Flush rejected in notification phase must not drain inbox")
+			},
+			false,
+		)
+		defer w.Destroy()
+		w.Run()
+		s.Set(1)
+		assert.False(t, inboxRan)
+		SetScheduler(prevSched)
+		Flush()
+		assert.True(t, inboxRan)
+
+		// 2. Destroying a child DestroyRef inside a parent Effect must not track signals or leak OnCleanup into parent.
+		childSecret := NewSignal(10)
+		childRef := NewDestroyRef()
+		childRef.OnDestroy(func() {
+			_ = childSecret.Get()
+			assert.Panics(t, func() { OnCleanup(func() {}) })
+		})
+		parentRuns := 0
+		parentTrigger := NewSignal(0)
+		parent := Effect(func() {
+			_ = parentTrigger.Get()
+			parentRuns++
+			childRef.Destroy()
+		})
+		defer parent.Destroy()
+		assert.Equal(t, 1, parentRuns)
+		childSecret.Set(20)
+		assert.Equal(t, 1, parentRuns, "parent Effect must not track signals read inside child DestroyRef.Destroy")
+
+		// 3. Failed Effect constructor must not append dead callback into DestroyRef, and Watch.Destroy clears fn even if cleanup panics.
+		longLived := NewDestroyRef()
+		assert.PanicsWithValue(t, "init fail", func() {
+			_ = Effect(func() { panic("init fail") }, EffectOptions{DestroyRef: longLived})
+		})
+		assert.Empty(t, longLived.fns)
+
+		panicWatch := CreateWatch(func() {
+			OnCleanup(func() { panic("cleanup boom") })
+		}, nil, false)
+		panicWatch.Run()
+		assert.PanicsWithValue(t, "cleanup boom", func() { panicWatch.Destroy() })
+		assert.Nil(t, panicWatch.fn)
+		assert.Nil(t, panicWatch.schedule)
+
+		// 4. Re-entrant Watch.Run() inside fn is ignored without corrupting dependency links.
+		reentSig := NewSignal(1)
+		reentRuns := 0
+		var reentW *Watch
+		reentW = CreateWatch(func() {
+			reentRuns++
+			_ = reentSig.Get()
+			if reentRuns == 1 {
+				reentW.Run() // recursive re-entry must be a safe no-op
+			}
+		}, nil, false)
+		defer reentW.Destroy()
+		reentW.Run()
+		assert.Equal(t, 1, reentRuns)
+		reentSig.Set(2)
+		reentW.Run()
+		assert.Equal(t, 2, reentRuns)
+	})
+
+	t.Run("OnCleanup self-destroy does not nil-panic and OnCleanup panic preserves Effect dependencies", func(t *testing.T) {
+		// 1. Self-destroying inside OnCleanup before next run must exit cleanly without calling nil fn.
+		s1 := NewSignal(0)
+		runs1 := 0
+		var ref1 *EffectRef
+		ref1 = Effect(func() {
+			_ = s1.Get()
+			runs1++
+			OnCleanup(func() {
+				ref1.Destroy()
+			})
+		})
+		assert.Equal(t, 1, runs1)
+		assert.NotPanics(t, func() {
+			s1.Set(1)
+		})
+		assert.Equal(t, 1, runs1, "effect destroyed inside OnCleanup must not re-run")
+
+		// 2. Panic inside OnCleanup must preserve existing dependency links for future signal updates.
+		s2 := NewSignal(0)
+		var seen []int
+		ref2 := Effect(func() {
+			v := s2.Get()
+			seen = append(seen, v)
+			if v == 0 {
+				OnCleanup(func() {
+					panic("cleanup failed once")
+				})
+			}
+		})
+		defer ref2.Destroy()
+		assert.Equal(t, []int{0}, seen)
+
+		assert.PanicsWithValue(t, "cleanup failed once", func() {
+			s2.Set(1)
+		})
+		assert.Equal(t, []int{0}, seen)
+
+		// Next signal update must still notify ref2 because dependencies were preserved!
+		s2.Set(2)
+		assert.Equal(t, []int{0, 2}, seen)
+	})
+
+	t.Run("concurrent ScheduleAsync and Flush never lose wakeups", func(t *testing.T) {
+		wakeCh := make(chan struct{}, 1)
+		prev := SetScheduler(func(_ func()) {
+			select {
+			case wakeCh <- struct{}{}:
+			default:
+			}
+		})
+		defer func() {
+			SetScheduler(prev)
+			Flush()
+		}()
+
+		const total = 500
+		delivered := 0
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for range total {
+				ScheduleAsync(func() {
+					delivered++
+				})
+			}
+		})
+
+		// Interleave stray empty Flushes with strictly wake-driven waits (no busy-poll fallback):
+		// any Dekker lost wakeup would stall <-wakeCh and fail on the deadline.
+		deadline := time.After(3 * time.Second)
+		for delivered < total {
+			Flush()
+			if delivered >= total {
+				break
+			}
+			select {
+			case <-wakeCh:
+				Flush()
+			case <-deadline:
+				t.Fatalf("lost wakeup: only %d/%d ScheduleAsync callbacks delivered", delivered, total)
+			}
+		}
+		wg.Wait()
+		Flush()
+		assert.Equal(t, total, delivered)
+	})
+
+	t.Run("SetScheduler callback runs strictly after notification phase with all sibling Effects queued", func(t *testing.T) {
+		paused := NewSignal(false)
+		src := NewSignal(0)
+		var log []string
+
+		e1 := Effect(func() {
+			if src.Get() > 0 {
+				log = append(log, "e1")
+			}
+		})
+		defer e1.Destroy()
+		e2 := Effect(func() {
+			if src.Get() > 0 {
+				log = append(log, "e2")
+			}
+		})
+		defer e2.Destroy()
+
+		schedCalls := 0
+		prev := SetScheduler(func(flush func()) {
+			schedCalls++
+			// Must be outside inNotificationPhase: reading a Signal and synchronously invoking flush() both succeed!
+			if !paused.Get() {
+				flush()
+			}
+		})
+		defer SetScheduler(prev)
+
+		assert.NotPanics(t, func() {
+			src.Set(1)
+		})
+		assert.Equal(t, 1, schedCalls)
+		assert.Equal(t, []string{"e1", "e2"}, log, "all sibling Effects must be queued before customScheduler fires")
+	})
+
+	t.Run("re-entrant ScheduleAsync during active Flush with synchronous SetScheduler never wedges dispatchPending", func(t *testing.T) {
+		paused := NewSignal(false)
+		schedCalls := 0
+		prev := SetScheduler(func(flush func()) {
+			schedCalls++
+			if !paused.Get() {
+				flush()
+			}
+		})
+		defer func() {
+			SetScheduler(prev)
+			Flush()
+		}()
+
+		src := NewSignal(0)
+		asyncDelivered := 0
+		ref := Effect(func() {
+			v := src.Get()
+			if v == 1 {
+				// Re-enters SetScheduler synchronously while outer Flush has flushing == true!
+				ScheduleAsync(func() {
+					asyncDelivered++
+				})
+			}
+		})
+		defer ref.Destroy()
+
+		src.Set(1)
+		assert.Equal(t, 1, asyncDelivered)
+
+		// Subsequent Signal.Set and ScheduleAsync MUST still fire SetScheduler (dispatchPending must not be stuck true)!
+		callsBefore := schedCalls
+		src.Set(2)
+		assert.Greater(t, schedCalls, callsBefore, "Signal.Set after re-entrant Flush must still notify SetScheduler")
+
+		callsBefore = schedCalls
+		ScheduleAsync(func() {
+			asyncDelivered++
+		})
+		assert.Greater(t, schedCalls, callsBefore, "ScheduleAsync after re-entrant Flush must still notify SetScheduler")
+		assert.Equal(t, 2, asyncDelivered)
+	})
+
+	t.Run("scheduler callbacks isolate caller Watch context, OnCleanup rejects notification phase, Computed blocks side-effect primitives, and Batch exit flushes pending effects on scheduler switch", func(t *testing.T) {
+		// 1. Owner-goroutine SetScheduler triggered inside a writable Watch.Run does not subscribe Watch to scheduler signals or leak OnCleanup.
+		schedFlag := NewSignal(false)
+		prev := SetScheduler(func(_ func()) {
+			_ = schedFlag.Get()
+			assert.Panics(t, func() { OnCleanup(func() {}) })
+		})
+		defer func() {
+			SetScheduler(prev)
+			Flush()
+		}()
+
+		dummySig := NewSignal(0)
+		dummyEff := Effect(func() { _ = dummySig.Get() })
+		defer dummyEff.Destroy()
+
+		watchTrigger := NewSignal(0)
+		watchRuns := 0
+		w := CreateWatch(
+			func() {
+				watchRuns++
+				if watchTrigger.Get() == 1 {
+					dummySig.Set(1) // invokes customScheduler synchronously while activeConsumer == w!
+				}
+			},
+			nil,
+			true,
+		)
+		defer w.Destroy()
+		w.Run()
+		assert.Equal(t, 1, watchRuns)
+		watchTrigger.Set(1)
+		w.Run()
+		assert.Equal(t, 2, watchRuns)
+
+		// Changing schedFlag read inside SetScheduler callback must NOT mark w dirty!
+		schedFlag.Set(true)
+		w.Run()
+		assert.Equal(t, 2, watchRuns, "writable Watch must not track signals read inside SetScheduler callback")
+		Flush()
+
+		// 2. Calling OnCleanup inside CreateWatch schedule hook (notification phase) must panic rather than hijacking outer Effect!
+		SetScheduler(prev)
+		notifSig := NewSignal(0)
+		notifWatch := CreateWatch(
+			func() { _ = notifSig.Get() },
+			func(_ *Watch) {
+				assert.Panics(t, func() { OnCleanup(func() {}) })
+			},
+			false,
+		)
+		defer notifWatch.Destroy()
+		notifWatch.Run()
+
+		outerTrigger := NewSignal(0)
+		outerCleanups := 0
+		outerEff := Effect(func() {
+			if outerTrigger.Get() == 1 {
+				OnCleanup(func() { outerCleanups++ })
+				notifSig.Set(1)
+			}
+		})
+		outerTrigger.Set(1)
+		outerEff.Destroy()
+		assert.Equal(t, 1, outerCleanups)
+
+		// 3. Pure Computed derivations reject Effect, Flush, DestroyRef.Destroy/OnDestroy, Watch lifecycle, and SetScheduler.
+		protectedRef := NewDestroyRef()
+		destroyedRan := false
+		protectedRef.OnDestroy(func() { destroyedRan = true })
+
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				_ = Effect(func() {})
+				return 0
+			}).Get()
+		})
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				Flush()
+				return 0
+			}).Get()
+		})
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				protectedRef.Destroy()
+				return 0
+			}).Get()
+		})
+		assert.False(t, destroyedRan, "DestroyRef.Destroy inside Computed must panic before wiping or running callbacks")
+		assert.False(t, protectedRef.destroyed)
+
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				_ = CreateWatch(func() {}, nil, false)
+				return 0
+			}).Get()
+		})
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				notifWatch.Notify()
+				return 0
+			}).Get()
+		})
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				notifWatch.Run()
+				return 0
+			}).Get()
+		})
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				notifWatch.Destroy()
+				return 0
+			}).Get()
+		})
+		assert.Panics(t, func() {
+			_ = NewComputed(func() int {
+				SetScheduler(nil)
+				return 0
+			}).Get()
+		})
+
+		protectedRef.Destroy()
+		assert.True(t, destroyedRan)
+
+		// 4. Clearing SetScheduler inside Batch when effectActive already had pending work flushes on Batch exit.
+		holdPrev := SetScheduler(func(func()) {})
+		bs := NewSignal(0)
+		bRuns := 0
+		bEff := Effect(func() {
+			_ = bs.Get()
+			bRuns++
+		})
+		defer bEff.Destroy()
+		assert.Equal(t, 1, bRuns)
+
+		bs.Set(1) // Queued in effectActive under no-op scheduler
+		assert.Equal(t, 1, bRuns)
+
+		Batch(func() {
+			SetScheduler(holdPrev) // Switch back to synchronous default inside Batch without new writes
+		})
+		assert.Equal(t, 2, bRuns, "Batch exit must flush pre-existing pending effects after SetScheduler switch")
+	})
+
+	t.Run("notification phase protects Computed/LinkedSignal from permanent stateErrored corruption, blocks signal writes, and Watch.Notify forces post-init re-run", func(t *testing.T) {
+		// 1. Reading an unset/dirty Computed or LinkedSignal during notification phase panics cleanly without running computation or bricking the node.
+		src := NewSignal(10)
+		compRuns := 0
+		comp := NewComputed(func() int {
+			compRuns++
+			return src.Get() * 2
+		})
+		lsRuns := 0
+		ls := NewLinkedSignal(func() int {
+			lsRuns++
+			return src.Get() * 3
+		})
+		victim := NewSignal(99)
+
+		trigger := NewSignal(0)
+		w := CreateWatch(
+			func() { _ = trigger.Get() },
+			func(_ *Watch) {
+				assert.PanicsWithValue(t, "signals: cannot read signals during notification phase", func() {
+					_ = comp.Get()
+				})
+				assert.PanicsWithValue(t, "signals: cannot read signals during notification phase", func() {
+					_ = ls.Get()
+				})
+				assert.PanicsWithValue(t, "signals: cannot write to signals during notification phase", func() {
+					victim.Set(123)
+				})
+				assert.PanicsWithValue(t, "signals: cannot write to signals during notification phase", func() {
+					ls.Set(456)
+				})
+				assert.PanicsWithValue(t, "signals: cannot call Batch during notification phase", func() {
+					Batch(func() {})
+				})
+			},
+			false,
+		)
+		defer w.Destroy()
+		w.Run()
+
+		trigger.Set(1)
+		assert.Equal(t, 0, compRuns, "Computed must not execute during notification phase")
+		assert.Equal(t, 0, lsRuns, "LinkedSignal must not execute during notification phase")
+		assert.Equal(t, 99, victim.Get(), "Signal.Set during notification phase must panic before mutating value")
+
+		// Outside notification phase, both Computed and LinkedSignal must still evaluate normally!
+		assert.Equal(t, 20, comp.Get())
+		assert.Equal(t, 30, ls.Get())
+
+		// 2. Explicit Watch.Notify() after initial run forces Watch.Run() to re-execute even if no signal changed,
+		//    while graph-pushed dirty notifications via unchanged Computed still skip redundant runs.
+		base := NewSignal(2)
+		isEven := NewComputed(func() bool { return base.Get()%2 == 0 })
+		manualRuns := 0
+		schedCount := 0
+		manualW := CreateWatch(
+			func() {
+				_ = isEven.Get()
+				manualRuns++
+			},
+			func(_ *Watch) {
+				schedCount++
+			},
+			false,
+		)
+		defer manualW.Destroy()
+
+		manualW.Notify()
+		assert.Equal(t, 1, schedCount)
+		manualW.Run()
+		assert.Equal(t, 1, manualRuns)
+
+		// Graph-pushed dirty notification where intermediate Computed value does NOT change (2 -> 4, still true): skipped!
+		base.Set(4)
+		assert.Equal(t, 2, schedCount)
+		manualW.Run()
+		assert.Equal(t, 1, manualRuns)
+
+		// Explicit manualW.Notify() with zero signal changes: MUST force manualW.Run() to execute (aligned with Angular watch.ts)!
+		manualW.Notify()
+		assert.Equal(t, 3, schedCount)
+		manualW.Run()
+		assert.Equal(t, 2, manualRuns)
+
+		// Subsequent unnotified manualW.Run() without Notify() or signal change remains a no-op.
+		manualW.Run()
+		assert.Equal(t, 2, manualRuns)
 	})
 }

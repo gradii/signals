@@ -8,7 +8,7 @@ import (
 
 const maxFlushIterations = 100_000
 
-// DestroyRef is a lightweight 24-byte teardown collector (aligned with Angular's DestroyRef)
+// DestroyRef is a lightweight 32-byte teardown collector (aligned with Angular's DestroyRef)
 // for grouping multiple EffectRefs and Resources under a single Destroy() call.
 type DestroyRef struct {
 	fns       []func()
@@ -24,10 +24,15 @@ func NewDestroyRef() *DestroyRef {
 // OnDestroy registers fn to run when Destroy() is called (or runs fn immediately if already destroyed).
 func (d *DestroyRef) OnDestroy(fn func()) {
 	checkGoroutine("DestroyRef.OnDestroy", "")
+	if inComputedDepth > 0 {
+		panic("signals: cannot call DestroyRef.OnDestroy within a computed derivation")
+	}
 	if fn == nil {
 		return
 	}
 	if d.destroyed {
+		prevConsumer, prevWatch := pauseReactiveContext()
+		defer resumeReactiveContext(prevConsumer, prevWatch)
 		fn()
 		return
 	}
@@ -40,12 +45,18 @@ func (d *DestroyRef) Destroy() {
 	enterGoroutine("DestroyRef.Destroy", "")
 	defer leaveGoroutine()
 
+	if inComputedDepth > 0 {
+		panic("signals: cannot call DestroyRef.Destroy within a computed derivation")
+	}
 	if d.destroyed {
 		return
 	}
 	d.destroyed = true
 	fns := d.fns
 	d.fns = nil
+
+	prevConsumer, prevWatch := pauseReactiveContext()
+	defer resumeReactiveContext(prevConsumer, prevWatch)
 
 	var firstPanic any
 	panicked := false
@@ -99,18 +110,16 @@ func OnCleanup(cleanupFn func()) {
 	if inComputedDepth > 0 {
 		panic("signals: OnCleanup cannot be called inside a Computed or LinkedSignal derivation")
 	}
+	if inNotificationPhase {
+		panic("signals: OnCleanup cannot be called during notification phase")
+	}
 	w := executingWatch
 	if w == nil {
 		panic("signals: OnCleanup can only be called synchronously during Watch or Effect execution")
 	}
 	if w.hasFlag(flagDisposed) {
-		prevConsumer := setActiveConsumer(nil)
-		prevWatch := executingWatch
-		executingWatch = nil
-		defer func() {
-			executingWatch = prevWatch
-			setActiveConsumer(prevConsumer)
-		}()
+		prevConsumer, prevWatch := pauseReactiveContext()
+		defer resumeReactiveContext(prevConsumer, prevWatch)
 		cleanupFn()
 		return
 	}
@@ -144,6 +153,9 @@ func CreateWatch(
 		panic("signals: CreateWatch fn cannot be nil")
 	}
 	checkGoroutine("CreateWatch", "")
+	if inComputedDepth > 0 {
+		panic("signals: cannot call CreateWatch within a computed derivation")
+	}
 	w := &Watch{}
 	w.initWatch(fn, schedule, allowSignalWrites, "")
 	return w
@@ -177,9 +189,13 @@ func (w *Watch) Notify() {
 	enterGoroutine("Watch.Notify", w.debugName)
 	defer leaveGoroutine()
 
+	if inComputedDepth > 0 {
+		panic("signals: cannot call Watch.Notify within a computed derivation")
+	}
 	if w.hasFlag(flagDisposed) {
 		return
 	}
+	w.addFlag(flagManualNotify)
 	consumerMarkDirty(&w.consumerNode)
 }
 
@@ -188,18 +204,33 @@ func (w *Watch) Run() {
 	enterGoroutine("Watch.Run", w.debugName)
 	defer leaveGoroutine()
 
-	if w.hasFlag(flagDisposed) || w.fn == nil {
+	if inComputedDepth > 0 {
+		panic("signals: cannot call Watch.Run within a computed derivation")
+	}
+	if w.hasFlag(flagDisposed) || w.fn == nil || w.hasFlag(flagRecomputing) {
 		return
 	}
 	if inNotificationPhase {
 		panic("signals: schedulers cannot synchronously execute watches while scheduling")
 	}
 
-	w.removeFlag(flagDirty)
-	if w.version > 0 && !consumerPollProducersForChange(&w.consumerNode) {
+	wasManual := w.hasFlag(flagManualNotify)
+	w.removeFlag(flagDirty | flagManualNotify)
+	if w.version > 0 && !wasManual && !consumerPollProducersForChange(&w.consumerNode) {
 		return
 	}
 	w.version++
+
+	if w.cleanupFn != nil {
+		w.addFlag(flagRecomputing)
+		func() {
+			defer w.removeFlag(flagRecomputing)
+			w.runCleanupUntracked()
+		}()
+		if w.hasFlag(flagDisposed) || w.fn == nil {
+			return
+		}
+	}
 
 	prevConsumer := consumerBeforeComputation(&w.consumerNode)
 	prevWatch := executingWatch
@@ -210,7 +241,6 @@ func (w *Watch) Run() {
 		consumerAfterComputation(&w.consumerNode, prevConsumer)
 	}()
 
-	w.runCleanupUntracked()
 	w.fn()
 }
 
@@ -218,6 +248,9 @@ func (w *Watch) Run() {
 func (w *Watch) Cleanup() {
 	enterGoroutine("Watch.Cleanup", w.debugName)
 	defer leaveGoroutine()
+	if inComputedDepth > 0 {
+		panic("signals: cannot call Watch.Cleanup within a computed derivation")
+	}
 	w.runCleanupUntracked()
 }
 
@@ -227,13 +260,8 @@ func (w *Watch) runCleanupUntracked() {
 	}
 	fn := w.cleanupFn
 	w.cleanupFn = nil
-	prevConsumer := setActiveConsumer(nil)
-	prevWatch := executingWatch
-	executingWatch = nil
-	defer func() {
-		executingWatch = prevWatch
-		setActiveConsumer(prevConsumer)
-	}()
+	prevConsumer, prevWatch := pauseReactiveContext()
+	defer resumeReactiveContext(prevConsumer, prevWatch)
 	fn()
 }
 
@@ -243,13 +271,16 @@ func (w *Watch) Destroy() {
 	enterGoroutine("Watch.Destroy", w.debugName)
 	defer leaveGoroutine()
 
+	if inComputedDepth > 0 {
+		panic("signals: cannot call Watch.Destroy within a computed derivation")
+	}
 	if w.hasFlag(flagDisposed) {
 		return
 	}
 	consumerDestroy(&w.consumerNode)
-	w.runCleanupUntracked()
 	w.fn = nil
 	w.schedule = nil
+	w.runCleanupUntracked()
 }
 
 // EffectOptions configures optional DestroyRef lifecycle binding and debug name for Effect.
@@ -282,15 +313,19 @@ func Effect(fn func(), options ...EffectOptions) *EffectRef {
 	enterGoroutine("Effect", opts.DebugName)
 	defer leaveGoroutine()
 
+	if inComputedDepth > 0 {
+		panic("signals: cannot create Effect within a computed derivation")
+	}
+	if inNotificationPhase {
+		panic("signals: cannot create Effect during notification phase")
+	}
+
 	ref := &EffectRef{}
 	ref.w.initWatch(fn, enqueueDefaultEffect, true, opts.DebugName)
 
-	if opts.DestroyRef != nil {
-		if opts.DestroyRef.destroyed {
-			ref.w.Destroy()
-			return ref
-		}
-		opts.DestroyRef.OnDestroy(ref.Destroy)
+	if opts.DestroyRef != nil && opts.DestroyRef.destroyed {
+		ref.w.Destroy()
+		return ref
 	}
 
 	// Wrap initial synchronous run in Batch so any self-writes settle cleanly after dependency tracking finishes.
@@ -303,6 +338,10 @@ func Effect(fn func(), options ...EffectOptions) *EffectRef {
 	}()
 	Batch(ref.w.Run)
 	completed = true
+
+	if opts.DestroyRef != nil {
+		opts.DestroyRef.OnDestroy(ref.Destroy)
+	}
 	return ref
 }
 
@@ -317,12 +356,6 @@ func enqueueDefaultEffect(w *Watch) {
 	scheduled = true
 	if batchDepth > 0 {
 		batchDirty = true
-		return
-	}
-	if customScheduler != nil && !flushing {
-		if dispatchPending.CompareAndSwap(false, true) {
-			invokeCustomScheduler(customScheduler)
-		}
 	}
 }
 
@@ -341,12 +374,18 @@ func invokeCustomScheduler(sched func(flush func())) {
 	panicked = false
 }
 
+func invokeCustomSchedulerOwner(sched func(flush func())) {
+	prevConsumer, prevWatch := pauseReactiveContext()
+	defer resumeReactiveContext(prevConsumer, prevWatch)
+	invokeCustomScheduler(sched)
+}
+
 func hasPendingWork() bool {
 	return scheduled || hasInbox.Load() || len(effectActive) > 0
 }
 
 func flushIfUnscheduled() {
-	if batchDepth > 0 {
+	if batchDepth > 0 || inComputedDepth > 0 || inNotificationPhase {
 		return
 	}
 	if !hasPendingWork() {
@@ -354,7 +393,7 @@ func flushIfUnscheduled() {
 	}
 	if customScheduler != nil {
 		if !flushing && dispatchPending.CompareAndSwap(false, true) {
-			invokeCustomScheduler(customScheduler)
+			invokeCustomSchedulerOwner(customScheduler)
 		}
 		return
 	}
@@ -369,6 +408,12 @@ func flushIfUnscheduled() {
 // onSchedule(Flush) notification per pending cycle instead of flushing synchronously on Set.
 func SetScheduler(onSchedule func(flush func())) (prev func(flush func())) {
 	checkGoroutine("SetScheduler", "")
+	if inComputedDepth > 0 {
+		panic("signals: cannot call SetScheduler within a computed derivation")
+	}
+	if inNotificationPhase {
+		panic("signals: cannot call SetScheduler during notification phase")
+	}
 	prev = customScheduler
 	customScheduler = onSchedule
 	inboxMu.Lock()
@@ -377,7 +422,7 @@ func SetScheduler(onSchedule func(flush func())) (prev func(flush func())) {
 	dispatchPending.Store(false)
 	if onSchedule != nil && !flushing && batchDepth == 0 && hasPendingWork() {
 		if dispatchPending.CompareAndSwap(false, true) {
-			invokeCustomScheduler(onSchedule)
+			invokeCustomSchedulerOwner(onSchedule)
 		}
 	}
 	return prev
@@ -391,12 +436,19 @@ func Batch(fn func()) {
 	enterGoroutine("Batch", "")
 	defer leaveGoroutine()
 
+	if inNotificationPhase {
+		panic("signals: cannot call Batch during notification phase")
+	}
+
 	batchDepth++
 	defer func() {
 		batchDepth--
-		if batchDepth == 0 && (batchDirty || hasInbox.Load()) {
+		if batchDepth == 0 {
+			dirty := batchDirty
 			batchDirty = false
-			flushIfUnscheduled()
+			if dirty || hasPendingWork() {
+				flushIfUnscheduled()
+			}
 		}
 	}()
 
@@ -464,8 +516,8 @@ func drainInbox() {
 		inboxMu.Unlock()
 	}()
 
-	prev := setActiveConsumer(nil)
-	defer setActiveConsumer(prev)
+	prevConsumer, prevWatch := pauseReactiveContext()
+	defer resumeReactiveContext(prevConsumer, prevWatch)
 
 	for i, fn := range batch {
 		consumed = i + 1
@@ -479,22 +531,28 @@ func Flush() {
 	enterGoroutine("Flush", "")
 	defer leaveGoroutine()
 
+	if inNotificationPhase {
+		panic("signals: cannot call Flush during notification phase")
+	}
+	if inComputedDepth > 0 {
+		panic("signals: cannot call Flush within a computed derivation")
+	}
 	if flushing {
 		return
 	}
+	dispatchPending.Store(false)
 	if !hasPendingWork() {
-		dispatchPending.Store(false)
 		return
 	}
 
 	flushing = true
 	loopExceeded := false
-	dispatchPending.Store(false)
 	defer func() {
 		flushing = false
 		if !loopExceeded && customScheduler != nil && batchDepth == 0 && hasPendingWork() {
+			dispatchPending.Store(false)
 			if dispatchPending.CompareAndSwap(false, true) {
-				invokeCustomScheduler(customScheduler)
+				invokeCustomSchedulerOwner(customScheduler)
 			}
 		}
 	}()
@@ -506,19 +564,23 @@ func Flush() {
 		}
 
 		if !hasPendingWork() {
-			break
+			dispatchPending.Store(false)
+			if !hasPendingWork() {
+				break
+			}
+			continue
 		}
 
 		scheduled = false
+		batch := effectActive
+		if len(batch) == 0 {
+			continue
+		}
+
 		iterations++
 		if iterations > maxFlushIterations {
 			loopExceeded = true
 			panic(errors.New("signals: possible infinite effect update loop detected"))
-		}
-
-		batch := effectActive
-		if len(batch) == 0 {
-			continue
 		}
 		effectActive = effectSpare[:0]
 		effectSpare = nil

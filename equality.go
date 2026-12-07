@@ -1,20 +1,51 @@
 package signals
 
-import "reflect"
+import (
+	"reflect"
+	"unsafe"
+)
 
 // EqualFn compares two signal values and reports whether they should be treated as equal.
 type EqualFn[T any] func(a, b T) bool
 
 func evalNodeEqual[T any](p *producerNode, eq EqualFn[T], a, b T) bool {
 	if eq != nil {
-		prev := setActiveConsumer(nil)
-		defer setActiveConsumer(prev)
+		prevConsumer, prevWatch := pauseReactiveContext()
+		defer resumeReactiveContext(prevConsumer, prevWatch)
 		return eq(a, b)
 	}
 	if p.hasFlag(flagComparable) {
-		return any(a) == any(b)
+		return comparableEqual(a, b)
 	}
 	return defaultFallbackEqual(a, b)
+}
+
+// comparableEqual matches Go's `==` on strictly comparable types while also treating
+// IEEE-754 float32/float64 NaN values (including defined float types) as equal to NaN,
+// aligned with Angular's Object.is.
+func comparableEqual[T any](a, b T) bool {
+	if any(a) == any(b) {
+		return true
+	}
+	switch av := any(a).(type) {
+	case float64:
+		bv := any(b).(float64)
+		return av != av && bv != bv
+	case float32:
+		bv := any(b).(float32)
+		return av != av && bv != bv
+	}
+	switch reflect.TypeFor[T]().Kind() {
+	case reflect.Float64:
+		av := *(*float64)(unsafe.Pointer(&a))
+		bv := *(*float64)(unsafe.Pointer(&b))
+		return av != av && bv != bv
+	case reflect.Float32:
+		av := *(*float32)(unsafe.Pointer(&a))
+		bv := *(*float32)(unsafe.Pointer(&b))
+		return av != av && bv != bv
+	}
+	return false
 }
 
 func isStrictlyComparableType[T any]() bool {
@@ -68,7 +99,15 @@ func defaultFallbackEqual(a, b any) bool {
 	}
 
 	if isStrictlyComparable(aType) {
-		return a == b
+		if a == b {
+			return true
+		}
+		if aType.Kind() == reflect.Float32 || aType.Kind() == reflect.Float64 {
+			af := aVal.Float()
+			bf := bVal.Float()
+			return af != af && bf != bf
+		}
+		return false
 	}
 
 	return reflect.DeepEqual(a, b)

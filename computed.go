@@ -68,7 +68,7 @@ func (c *Computed[T]) markedDirty() {}
 
 func (c *Computed[T]) recomputeValue() {
 	if c.state == stateComputing {
-		panic("signals: Detected cycle in computations.")
+		panic(cyclePanicMsg)
 	}
 
 	oldVal := c.value
@@ -91,6 +91,9 @@ func (c *Computed[T]) recomputeValue() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				if _, isCross := rec.(*CrossGoroutineError); isCross {
+					c.state = oldState
+					c.addFlag(flagUnset)
+					c.removeFlag(flagDirty)
 					panic(rec)
 				}
 				panicked = true
@@ -110,10 +113,16 @@ func (c *Computed[T]) recomputeValue() {
 		c.err = caughtErr
 		c.state = stateErrored
 		c.removeFlag(flagUnset)
+		if msg, ok := caughtErr.(string); ok && msg == cyclePanicMsg {
+			c.addFlag(flagCycleErrored)
+		} else {
+			c.removeFlag(flagCycleErrored)
+		}
 		c.version++
 		return
 	}
 
+	c.removeFlag(flagCycleErrored)
 	if oldState == stateValue && wasEqual {
 		c.value = oldVal
 		c.err = nil

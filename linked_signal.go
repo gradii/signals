@@ -166,10 +166,16 @@ func (l *linkedSignalNode[S, D]) Set(newValue D) {
 	assertWritesAllowed()
 
 	if l.customSet != nil {
-		l.customSet(newValue, l.rawSet)
+		l.invokeCustomSet(newValue)
 		return
 	}
 	l.rawSet(newValue)
+}
+
+func (l *linkedSignalNode[S, D]) invokeCustomSet(val D) {
+	prevConsumer, prevWatch := pauseReactiveContext()
+	defer resumeReactiveContext(prevConsumer, prevWatch)
+	l.customSet(val, l.rawSet)
 }
 
 func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
@@ -192,7 +198,7 @@ func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
 	l.value = newValue
 	l.err = nil
 	l.state = stateValue
-	l.removeFlag(flagUnset)
+	l.removeFlag(flagUnset | flagCycleErrored)
 	l.version++
 	producerIncrementEpoch()
 	l.markClean()
@@ -219,15 +225,10 @@ func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
 		panic(l.err)
 	}
 
-	curr := l.value
-	next := func() D {
-		prev2 := setActiveConsumer(nil)
-		defer setActiveConsumer(prev2)
-		return updater(curr)
-	}()
+	next := updater(l.value)
 
 	if l.customSet != nil {
-		l.customSet(next, l.rawSet)
+		l.invokeCustomSet(next)
 		return
 	}
 	l.rawSet(next)
@@ -248,7 +249,7 @@ func (l *linkedSignalNode[S, D]) markedDirty() {}
 
 func (l *linkedSignalNode[S, D]) recomputeValue() {
 	if l.state == stateComputing {
-		panic("signals: Detected cycle in computations.")
+		panic(cyclePanicMsg)
 	}
 
 	oldVal := l.value
@@ -275,6 +276,9 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 		defer func() {
 			if rec := recover(); rec != nil {
 				if _, isCross := rec.(*CrossGoroutineError); isCross {
+					l.state = oldState
+					l.addFlag(flagUnset)
+					l.removeFlag(flagDirty)
 					panic(rec)
 				}
 				panicked = true
@@ -307,6 +311,11 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 		l.err = caughtErr
 		l.state = stateErrored
 		l.removeFlag(flagUnset)
+		if msg, ok := caughtErr.(string); ok && msg == cyclePanicMsg {
+			l.addFlag(flagCycleErrored)
+		} else {
+			l.removeFlag(flagCycleErrored)
+		}
 		l.version++
 		return
 	}
@@ -333,5 +342,5 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 func cErrClear(err *any, state *valueState, p *producerNode) {
 	*err = nil
 	*state = stateValue
-	p.removeFlag(flagUnset)
+	p.removeFlag(flagUnset | flagCycleErrored)
 }

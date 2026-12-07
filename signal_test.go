@@ -2,6 +2,7 @@ package signals
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -174,6 +175,82 @@ func TestSignals(t *testing.T) {
 		})
 		assert.Equal(t, 0.0, allocs, "steady-state Vec3 reactive pipeline must be 0 allocs/op")
 		assert.Equal(t, Vec3{step * 2, (step + 1) * 2, (step + 2) * 2}, rendered)
+	})
+
+	t.Run("treats float32 and float64 NaN (including defined float types and boxed any) as equal to NaN", func(t *testing.T) {
+		type Celsius float64
+		type Float32Alias float32
+
+		f64 := NewSignal(math.NaN())
+		f32 := NewSignal(float32(math.NaN()))
+		cel := NewSignal(Celsius(math.NaN()))
+		f32Alias := NewSignal(Float32Alias(math.NaN()))
+		boxed := NewSignal[any](Celsius(math.NaN()))
+		runs := 0
+		ref := Effect(func() {
+			_ = f64.Get()
+			_ = f32.Get()
+			_ = cel.Get()
+			_ = f32Alias.Get()
+			_ = boxed.Get()
+			runs++
+		})
+		defer ref.Destroy()
+		assert.Equal(t, 1, runs)
+
+		f64.Set(math.NaN())
+		f32.Set(float32(math.NaN()))
+		cel.Set(Celsius(math.NaN()))
+		f32Alias.Set(Float32Alias(math.NaN()))
+		boxed.Set(Celsius(math.NaN()))
+		assert.Equal(t, 1, runs, "setting NaN over NaN must not notify downstream effects")
+
+		allocs := testing.AllocsPerRun(200, func() {
+			f64.Set(math.NaN())
+			cel.Set(Celsius(math.NaN()))
+		})
+		assert.Equal(t, 0.0, allocs, "NaN equality check must remain 0 allocs/op")
+	})
+
+	t.Run("custom EqualFn is isolated while Update untracks self-read yet tracks external signals (aligned with Angular)", func(t *testing.T) {
+		tol := NewSignal(5)
+		delta := NewSignal(1)
+		s := NewSignal(10, SignalOptions[int]{
+			Equal: func(a, b int) bool {
+				_ = tol.Get()
+				assert.Panics(t, func() { OnCleanup(func() {}) })
+				return a == b
+			},
+		})
+
+		effectRuns := 0
+		cleanups := 0
+		ref := Effect(func() {
+			effectRuns++
+			s.Update(func(cur int) int {
+				OnCleanup(func() { cleanups++ })
+				return cur + delta.Get()
+			})
+		})
+		assert.Equal(t, 1, effectRuns)
+		assert.Equal(t, 11, s.Get())
+
+		// Mutating tol read inside EqualFn must NOT re-trigger caller Effect.
+		tol.Set(10)
+		assert.Equal(t, 1, effectRuns)
+
+		// Mutating s directly must NOT re-trigger Effect (self-read of s inside Update was untracked!).
+		s.Set(100)
+		assert.Equal(t, 1, effectRuns)
+
+		// Mutating delta read inside updater MUST re-trigger caller Effect (aligned with Angular signalUpdateFn)!
+		delta.Set(5)
+		assert.Equal(t, 2, effectRuns)
+		assert.Equal(t, 105, s.Get())
+		assert.Equal(t, 1, cleanups)
+
+		ref.Destroy()
+		assert.Equal(t, 2, cleanups)
 	})
 }
 

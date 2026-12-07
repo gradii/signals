@@ -90,13 +90,7 @@ func (s *Signal[T]) Update(updater func(current T) T) {
 
 	assertWritesAllowed()
 
-	next := func() T {
-		prev := setActiveConsumer(nil)
-		defer setActiveConsumer(prev)
-		return updater(s.value)
-	}()
-
-	s.Set(next)
+	s.Set(updater(s.value))
 }
 
 // AsReadonly returns a zero-allocation read-only view of this Signal.
@@ -108,6 +102,9 @@ func (s *Signal[T]) AsReadonly() ReadonlySignal[T] {
 // String formats the current signal value and optional DebugName.
 func (s *Signal[T]) String() string {
 	checkGoroutine("Signal.String", s.debugName)
+	if inNotificationPhase {
+		panic("signals: cannot read signals during notification phase")
+	}
 	if s.debugName != "" {
 		return fmt.Sprintf("[Signal (%s): %v]", s.debugName, s.value)
 	}

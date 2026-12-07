@@ -419,4 +419,119 @@ func TestComputed(t *testing.T) {
 		assert.Equal(t, "err-2", recoverComp.Get())
 		assert.Equal(t, []string{"err-1", "err-2"}, effectSeen)
 	})
+
+	t.Run("recovers cleanly when a conditional 2-node cycle is broken by an upstream signal", func(t *testing.T) {
+		// 1. Cycle from initial UNSET state recovers both a and b.
+		cyclic := NewSignal(true)
+		var a, b *Computed[int]
+		a = NewComputed(func() int {
+			if cyclic.Get() {
+				return b.Get()
+			}
+			return 1
+		})
+		b = NewComputed(func() int {
+			return a.Get() + 1
+		})
+
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() {
+			_ = a.Get()
+		})
+
+		cyclic.Set(false)
+		assert.Equal(t, 1, a.Get())
+		assert.Equal(t, 2, b.Get(), "intermediate node b must recover cleanly once cycle is broken")
+
+		// 2. Cycle introduced AFTER nodes already cached stateValue must:
+		//    - keep panicking on repeated reads while cyclic (never silently returning stale 1/2),
+		//    - track recovering downstream Computed dependencies,
+		//    - and push-notify Live Effects without dirty-firewall wedging once broken!
+		recoveringDownstream := NewComputed(func() (res int) {
+			defer func() {
+				if recover() != nil {
+					res = -999
+				}
+			}()
+			return a.Get() * 10
+		})
+		assert.Equal(t, 10, recoveringDownstream.Get())
+
+		var liveObserved []string
+		ref := Effect(func() {
+			defer func() {
+				if rec := recover(); rec != nil {
+					liveObserved = append(liveObserved, fmt.Sprint(rec))
+				}
+			}()
+			liveObserved = append(liveObserved, fmt.Sprintf("b=%d", b.Get()))
+		})
+		defer ref.Destroy()
+		assert.Equal(t, []string{"b=2"}, liveObserved)
+
+		// Introduce cycle after valid values exist!
+		cyclic.Set(true)
+		assert.Equal(t, []string{"b=2", "signals: Detected cycle in computations."}, liveObserved)
+		assert.Equal(t, -999, recoveringDownstream.Get())
+
+		// Repeated reads while still cyclic MUST continue panicking (never returning stale 1 or 2).
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = a.Get() })
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = a.Get() })
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = b.Get() })
+		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = b.Get() })
+
+		// Break cycle again: Live Effect and recovering downstream Computed MUST both recover!
+		cyclic.Set(false)
+		assert.Equal(t, []string{"b=2", "signals: Detected cycle in computations.", "b=2"}, liveObserved)
+		assert.Equal(t, 10, recoveringDownstream.Get())
+		assert.Equal(t, 1, a.Get())
+		assert.Equal(t, 2, b.Get())
+	})
+
+	t.Run("restores node state cleanly if CrossGoroutineError escapes recomputeValue", func(t *testing.T) {
+		failCross := NewSignal(false)
+		valSig := NewSignal(42)
+		comp := NewComputed(func() int {
+			if failCross.Get() {
+				panic(&CrossGoroutineError{Op: "Signal.Get", OwnerGID: 1, CurrentGID: 2})
+			}
+			return valSig.Get()
+		})
+		linked := NewLinkedSignal(func() int {
+			if failCross.Get() {
+				panic(&CrossGoroutineError{Op: "Signal.Get", OwnerGID: 1, CurrentGID: 2})
+			}
+			return valSig.Get() + 100
+		})
+		mid := NewComputed(func() int { return comp.Get() + 1 })
+
+		// Populate stateValue first so oldState == stateValue is exercised too!
+		assert.Equal(t, 42, comp.Get())
+		assert.Equal(t, 43, mid.Get())
+		assert.Equal(t, 142, linked.Get())
+
+		var liveSeen []int
+		ref := Effect(func() {
+			defer func() { _ = recover() }()
+			liveSeen = append(liveSeen, mid.Get())
+		})
+		defer ref.Destroy()
+		assert.Equal(t, []int{43}, liveSeen)
+
+		// Synchronous Flush polls mid -> comp inside Watch.Run and lets fatal CrossGoroutineError escape!
+		assert.Panics(t, func() { failCross.Set(true) })
+		// Repeated reads while failCross is still true MUST keep panicking (never returning stale 42/142)!
+		assert.Panics(t, func() { _ = comp.Get() })
+		assert.Panics(t, func() { _ = comp.Get() })
+		assert.Panics(t, func() { _ = mid.Get() })
+		assert.Panics(t, func() { _ = linked.Get() })
+		assert.Panics(t, func() { _ = linked.Get() })
+
+		// After error condition clears, nodes and Live Effect must recover without dirty-firewall wedging!
+		valSig.Set(50)
+		failCross.Set(false)
+		assert.Equal(t, 50, comp.Get())
+		assert.Equal(t, 51, mid.Get())
+		assert.Equal(t, 150, linked.Get())
+		assert.Equal(t, []int{43, 51}, liveSeen)
+	})
 }

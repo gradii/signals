@@ -504,4 +504,99 @@ func TestResource(t *testing.T) {
 			_ = NewResourceWithOpt[int, string](nil, nil)
 		})
 	})
+
+	t.Run("Resource Set/Update/Reload panic before side-effects inside Computed and destroyed DestroyRef skips params", func(t *testing.T) {
+		flushUntil := withTestLoop(t)
+
+		started := make(chan struct{})
+		release := make(chan struct{})
+		cancelled := atomic.Bool{}
+
+		res := NewResource[struct{}, int](
+			nil,
+			func(ctx context.Context, _ struct{}) (int, error) {
+				close(started)
+				select {
+				case <-ctx.Done():
+					cancelled.Store(true)
+					return 0, ctx.Err()
+				case <-release:
+					return 77, nil
+				}
+			},
+		)
+		defer res.Destroy()
+		<-started
+
+		updaterRan := false
+		badSet := NewComputed(func() int {
+			res.Set(999)
+			return 0
+		})
+		badUpdate := NewComputed(func() int {
+			res.Update(func(v int) int {
+				updaterRan = true
+				return v + 1
+			})
+			return 0
+		})
+		badReload := NewComputed(func() int {
+			_ = res.Reload()
+			return 0
+		})
+		badDestroy := NewComputed(func() int {
+			res.Destroy()
+			return 0
+		})
+
+		assert.Panics(t, func() { _ = badSet.Get() })
+		assert.Panics(t, func() { _ = badUpdate.Get() })
+		assert.Panics(t, func() { _ = badReload.Get() })
+		assert.Panics(t, func() { _ = badDestroy.Get() })
+		assert.False(t, updaterRan, "Resource.Update inside Computed must panic before calling updater")
+		assert.False(t, cancelled.Load(), "Resource Set/Destroy inside Computed must panic before cancelling in-flight loader")
+
+		close(release)
+		flushUntil(func() bool { return !res.IsLoading() })
+		assert.Equal(t, 77, res.Value())
+
+		// Already-destroyed DestroyRef must not invoke params() or loader().
+		dead := NewDestroyRef()
+		dead.Destroy()
+		paramsCalled := 0
+		deadRes := NewResource(
+			func() int {
+				paramsCalled++
+				return 1
+			},
+			func(ctx context.Context, v int) (int, error) {
+				return v, nil
+			},
+			ResourceOptions[int]{DestroyRef: dead},
+		)
+		assert.Equal(t, 0, paramsCalled)
+		assert.Equal(t, ResourceIdle, deadRes.Status())
+
+		// Resource.Update inside Effect untracks self-read while tracking external signals read inside updater.
+		delta := NewSignal(3)
+		effectRuns := 0
+		ref := Effect(func() {
+			effectRuns++
+			res.Update(func(curr int) int {
+				return curr + delta.Get()
+			})
+		})
+		defer ref.Destroy()
+		assert.Equal(t, 1, effectRuns)
+		assert.Equal(t, 80, res.Value())
+
+		res.Set(100) // self-mutation must not re-trigger Effect
+		Flush()
+		assert.Equal(t, 1, effectRuns)
+
+		delta.Set(10) // external signal read inside updater MUST re-trigger Effect
+		Flush()
+		assert.Equal(t, 2, effectRuns)
+		assert.Equal(t, 110, res.Value())
+	})
 }

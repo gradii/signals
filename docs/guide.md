@@ -103,7 +103,7 @@ v := count.Get()
 // Write new value (no-op if equal to current value: does not bump version or notify consumers)
 count.Set(10)
 
-// Functional update (updater cannot be nil; runs untracked so reading inside updater adds no dependencies)
+// Functional update (updater cannot be nil; reading prev is untracked to prevent self-loops, while external signal reads inside updater are tracked)
 count.Update(func(prev int) int {
     return prev + 1
 })
@@ -118,7 +118,7 @@ _ = ro.Get()
 Whenever `Signal.Set`, `Computed`, `LinkedSignal`, or `Resource.Set` evaluates whether a value changed, `signals` applies three tiers in order:
 
 1. **Custom `EqualFn[T]` (Highest Priority)**: If `Options.Equal != nil`, executes `Equal(oldVal, newVal)` inside an untracked context.
-2. **Strictly Comparable Zero-Alloc Fast-Path (Default)**: At node construction, `reflect.TypeFor[T]()` checks once whether `T` is strictly comparable (`bool`, numeric types, `string`, pointers, channels, or `struct`s / `array`s whose fields are all strictly comparable). If so, `flagComparable` is set and runtime comparisons execute `any(a) == any(b)` on the stack (**0 reflection, 0 heap allocations**). Structs/arrays containing `interface{}` fields are excluded from this flag so uncomparable dynamic interface payloads can never cause a runtime `==` panic.
+2. **Strictly Comparable Zero-Alloc Fast-Path (Default)**: At node construction, `reflect.TypeFor[T]()` checks once whether `T` is strictly comparable (`bool`, numeric types, `string`, pointers, channels, or `struct`s / `array`s whose fields are all strictly comparable). If so, `flagComparable` is set and runtime comparisons execute `any(a) == any(b)` on the stack (**0 reflection, 0 heap allocations**), while treating IEEE-754 `float32`/`float64` `NaN == NaN` as equal (including defined float types, aligned with Angular's `Object.is`). Structs/arrays containing `interface{}` fields are excluded from this flag so uncomparable dynamic interface payloads can never cause a runtime `==` panic.
 3. **Dynamic / Uncomparable Safe Fallback**: For `slice`, `map`, `func`, or interface-bearing types without a custom `Equal`, `signals` safely falls back to runtime type checking + `reflect.DeepEqual(a, b)`.
 
 > **Performance Tip**: For high-frequency signals holding slices (`[]T`) or maps, pass an explicit `Equal` function (such as `slices.Equal`, or `func(_, _ []T) bool { return false }` to always notify on `Set`) to avoid `reflect.DeepEqual` reflection and interface boxing.
@@ -239,7 +239,7 @@ _ = ref // Can also be torn down individually at any time via ref.Destroy()
 
 **Reliability Guarantees:**
 - Signal writes **are allowed** inside `Effect` (`flagAllowWrites`). Wrapping the initial synchronous run in `Batch` ensures self-writes settle cleanly in FIFO waves after dependency tracking completes.
-- `signals.OnCleanup(fn)` binds to the currently executing `Effect` / `Watch` (including inside composable helper functions and `UntrackDo` blocks, while panicking if called outside synchronous execution, inside a `Computed`/`LinkedSignal` derivation, or inside a cleanup callback itself). Registering a single cleanup allocates **0 extra heap objects**; calling `OnCleanup` multiple times within the same run chains all registered cleanups in order (with `defer` protection so later cleanups still run even if an earlier one panics).
+- `signals.OnCleanup(fn)` binds to the currently executing `Effect` / `Watch` (including inside composable helper functions and `UntrackDo` blocks, while panicking if called outside synchronous execution, during the notification phase, inside a `Computed`/`LinkedSignal` derivation, or inside a cleanup callback itself). Registering a single cleanup allocates **0 extra heap objects**; calling `OnCleanup` multiple times within the same run chains all registered cleanups in order (with `defer` protection so later cleanups still run even if an earlier one panics).
 - If an `Effect` panics during its initial constructor run, it automatically detaches from all signals read prior to the panic so no unreachable zombie subscriber leaks.
 - `DestroyRef.Destroy()` isolates panics across callbacks: even if one teardown panics, all remaining `Effect` disconnections and `Resource` context cancellations still execute before the first panic is re-thrown.
 
@@ -283,6 +283,10 @@ signals.Effect(func() {
     _ = ev
 })
 ```
+
+> **Architecture Note — `Untrack` vs. Internal Hook Isolation (`pauseReactiveContext`)**:
+> - `Untrack` / `UntrackDo` **only disables signal dependency tracking** (`activeConsumer = nil`) while **keeping the current `Effect` / `Watch` scope (`executingWatch`) active**, so calling `signals.OnCleanup(fn)` inside an `UntrackDo` block within an `Effect` still works as expected.
+> - In Angular, `effect((onCleanup) => ...)` passes `onCleanup` as a local parameter, so external hooks like `equal` cannot access it lexically and `untracked(...)` alone is sufficient. Because `signals` exposes a package-level `signals.OnCleanup(fn)`, node-level and runtime callbacks (`EqualFn`, `LinkedSignalOptions.Set`, `DestroyRef` teardowns, cleanup execution, `SetScheduler`, and `ScheduleAsync` inbox draining) use internal `pauseReactiveContext()` to clear **both** `activeConsumer` and `executingWatch` — ensuring accidental `OnCleanup` calls inside comparators or hooks panic immediately instead of silently attaching to a caller `Effect`.
 
 ### 2.7 `Batch`, `Flush`, & `SetScheduler`: Coalescing & Frame Loops
 
@@ -486,7 +490,7 @@ Any violation immediately panics with a structured `*signals.CrossGoroutineError
 | `consumerNode` | **192 B** | — | `producerNode` embedded at byte offset 0 + 2-slot `inlineLinks` pool + `freeLinks` freelist |
 | `Computed[int]` | **232 B** | **1 alloc** | Lazy evaluation; zero reverse pointers while non-live |
 | `EffectRef` | **216 B** | **1 alloc** | Inlines `Watch` directly with no extra wrapper object |
-| `DestroyRef` | **24 B** | **1 alloc** | Lightweight LIFO teardown slice |
+| `DestroyRef` | **32 B** | **1 alloc** | Lightweight LIFO teardown slice |
 | `ReadonlySignal[T]` / `ReadonlyResource[T]` | **16 B (value)** | **0 allocs** | `AsReadonly()` returns a stack-allocated interface view |
 
 ### Benchmarks (Apple M2, `darwin/arm64`, Go 1.27)

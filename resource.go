@@ -262,6 +262,9 @@ func newResourceImpl[R, T any](
 	}
 
 	paramsComp := NewComputed(func() paramPair[R] {
+		if res.destroyed {
+			return paramPair[R]{}
+		}
 		val, ok := params()
 		return paramPair[R]{val: val, ok: ok}
 	})
@@ -425,8 +428,7 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 		ScheduleAsync(func() {
 			if fatalCrossErr != nil {
 				if r.activeReqID == reqID {
-					r.cancelLoad = nil
-					r.activeReqID = 0
+					r.abortInProgress()
 				}
 				panic(fatalCrossErr)
 			}
@@ -438,8 +440,7 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 			if st := Untrack(r.state.Get); st.reqID != reqID {
 				return
 			}
-			r.cancelLoad = nil
-			r.activeReqID = 0
+			r.abortInProgress()
 			if err != nil {
 				r.state.Set(resourceState[R, T]{
 					req:            reqSnap,
@@ -549,6 +550,8 @@ func (r *resourceImpl[R, T]) Set(value T) {
 	enterGoroutine("Resource.Set", r.debugName)
 	defer leaveGoroutine()
 
+	assertWritesAllowed()
+
 	if r.destroyed {
 		return
 	}
@@ -556,9 +559,13 @@ func (r *resourceImpl[R, T]) Set(value T) {
 	if st.status == ResourceLocal && st.hasVal {
 		isEq := false
 		if r.equal != nil {
-			isEq = Untrack(func() bool { return r.equal(st.value, value) })
+			isEq = func() bool {
+				prevConsumer, prevWatch := pauseReactiveContext()
+				defer resumeReactiveContext(prevConsumer, prevWatch)
+				return r.equal(st.value, value)
+			}()
 		} else if r.comparableVal {
-			isEq = any(st.value) == any(value)
+			isEq = comparableEqual(st.value, value)
 		} else {
 			isEq = defaultFallbackEqual(st.value, value)
 		}
@@ -586,6 +593,8 @@ func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 	enterGoroutine("Resource.Update", r.debugName)
 	defer leaveGoroutine()
 
+	assertWritesAllowed()
+
 	if r.destroyed {
 		return
 	}
@@ -597,13 +606,14 @@ func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 	if st.hasVal {
 		curr = st.value
 	}
-	next := Untrack(func() T { return updater(curr) })
-	r.Set(next)
+	r.Set(updater(curr))
 }
 
 func (r *resourceImpl[R, T]) Reload() bool {
 	enterGoroutine("Resource.Reload", r.debugName)
 	defer leaveGoroutine()
+
+	assertWritesAllowed()
 
 	if r.destroyed {
 		return false
@@ -622,6 +632,8 @@ func (r *resourceImpl[R, T]) Reload() bool {
 func (r *resourceImpl[R, T]) Destroy() {
 	enterGoroutine("Resource.Destroy", r.debugName)
 	defer leaveGoroutine()
+
+	assertWritesAllowed()
 
 	if r.destroyed {
 		return

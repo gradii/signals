@@ -103,7 +103,7 @@ v := count.Get()
 // 直接写入新值（若与旧值相等则静默返回，不递增 version 也不触发通知）
 count.Set(10)
 
-// 基于旧值计算新值（updater 不能为 nil；内部默认在无追踪上下文中执行，不会意外建立依赖）
+// 基于旧值计算新值（updater 不能为 nil；读取自身旧值 prev 为无追踪以防自循环，updater 内部读取的其他外部信号仍正常建立依赖）
 count.Update(func(prev int) int {
     return prev + 1
 })
@@ -118,7 +118,7 @@ _ = ro.Get()
 每当 `Signal.Set`、`Computed` 重算、`LinkedSignal` 重算或 `Resource.Set` 产出新值时，`signals` 按以下优先级判断新旧值是否相等：
 
 1. **自定义 `EqualFn[T]`（最高优先级）**：若 `Options.Equal != nil`，在无追踪（Untracked）模式下调用 `Equal(oldVal, newVal)`。
-2. **严格可比较类型零分配快路径（默认快路径）**：在节点创建时通过 `reflect.TypeFor[T]()` 一次性静态判定 `T` 是否为严格可比较类型（布尔、数值、字符串、指针、Channel，或全部字段均严格可比较的 `struct` / `array`）。若是，打上 `flagComparable` 标志，运行时直接走栈上 `any(a) == any(b)`（**0 反射、0 堆分配**，即便包含 `interface{}` 字段的结构体也会自动排除在快路径之外以避免运行时不可比较动态载荷 panic）。
+2. **严格可比较类型零分配快路径（默认快路径）**：在节点创建时通过 `reflect.TypeFor[T]()` 一次性静态判定 `T` 是否为严格可比较类型（布尔、数值、字符串、指针、Channel，或全部字段均严格可比较的 `struct` / `array`）。若是，打上 `flagComparable` 标志，运行时直接走栈上 `any(a) == any(b)`（**0 反射、0 堆分配**，并对 `float32`/`float64` 及自定义浮点别名类型按 Angular `Object.is` 语义将 `NaN == NaN` 视为相等；包含 `interface{}` 字段的结构体会自动排除在快路径之外以避免运行时不可比较动态载荷 panic）。
 3. **动态/不可比较类型安全回退**：对于 `slice`、`map`、`func` 或含 `any` 接口字段的复合类型，若未提供自定义 `Equal`，自动回退到安全的类型检查 + `reflect.DeepEqual(a, b)`，绝不会因 `==` 触发运行时 panic。
 
 > **性能建议**：如果 `Signal` 存放的是 `[]T` 或 `map[K]V` 且处于高频更新路径，推荐显式传入自定义 `Equal`（如 `slices.Equal`，或者当你希望每次 `Set` 都强制通知下游时传入 `func(a, b []T) bool { return false }`），从而避开 `reflect.DeepEqual`。
@@ -239,7 +239,7 @@ _ = ref // 也可随时单独调用 ref.Destroy()
 
 **`Effect` 与 `DestroyRef` 的可靠性保障：**
 - `Effect` 内部**允许**写入其他 `Signal`（`flagAllowWrites`）。首次同步执行包裹在 `Batch` 中，因此自触发的写入会在首次依赖收集完整结束后按 FIFO 波次干净收敛。
-- `signals.OnCleanup(fn)` 自动绑定到当前同步执行的 `Effect` / `Watch`（支持在可组合 helper 函数与 `UntrackDo` 内部直接调用；在同步执行期外、`Computed`/`LinkedSignal` 派生栈内或清理函数自身内部调用均会直接 panic）。单次注册保持 **0 额外堆分配**；同一轮内若多次调用 `OnCleanup(...)`，所有已注册的清理函数会按顺序链式执行（即使前一个清理函数 panic，后续清理函数依然由 `defer` 保障运行）；若下一次重跑没有再次注册，旧清理函数不会重复触发。
+- `signals.OnCleanup(fn)` 自动绑定到当前同步执行的 `Effect` / `Watch`（支持在可组合 helper 函数与 `UntrackDo` 内部直接调用；在同步执行期外、通知阶段、`Computed`/`LinkedSignal` 派生栈内或清理函数自身内部调用均会直接 panic）。单次注册保持 **0 额外堆分配**；同一轮内若多次调用 `OnCleanup(...)`，所有已注册的清理函数会按顺序链式执行（即使前一个清理函数 panic，后续清理函数依然由 `defer` 保障运行）；若下一次重跑没有再次注册，旧清理函数不会重复触发。
 - 若 `Effect` 在构造期的首次同步执行就发生 panic，运行时会自动将其从已读取的 `Signal` 上解绑销毁，绝不留下无法被调用方清理的“幽灵订阅”。
 - `DestroyRef.Destroy()` 具备**异常隔离**：即使其中某个销毁回调发生 panic，排在后面的其余 `Effect` 断连与 `Resource` Context 取消回调依然会全部执行完毕，最后再重抛第一个捕获到的 panic。
 
@@ -283,6 +283,10 @@ signals.Effect(func() {
     _ = ev
 })
 ```
+
+> **架构设计说明 —— 为什么 `Untrack` 与内部钩子隔离（`pauseReactiveContext`）不同？**
+> - `Untrack` / `UntrackDo` **只关闭“信号依赖追踪”**（`activeConsumer = nil`），**刻意保留当前正在运行的 `Effect` / `Watch` 作用域**（`executingWatch`），从而保证在 `Effect` 的 `UntrackDo` 块内部调用 `signals.OnCleanup(fn)` 依然能正常注册到外层 `Effect`。
+> - Angular 采用局部传参 `effect((onCleanup) => ...)`，外部比较器（如 `equal`）从词法作用域上拿不到 `onCleanup`，因此单靠 `untracked(...)` 就够了；而本库提供的是包级函数 `signals.OnCleanup(fn)`，因此节点级配置与运行时回调（`EqualFn`、`LinkedSignalOptions.Set`、`DestroyRef` 销毁、清理函数执行、`SetScheduler` 回调、`ScheduleAsync` 信箱消费）内部统一使用 `pauseReactiveContext()` **同时关闭信号追踪与 `OnCleanup` 作用域**——防止比较器或钩子中误调 `OnCleanup` 时偷偷挂到调用方 `Effect` 上，而是立即触发 panic。
 
 ### 2.7 `Batch`、`Flush` 与 `SetScheduler`：批量合并与帧调度
 
@@ -487,7 +491,7 @@ func main() {
 | `consumerNode` | **192 B** | — | `producerNode` 强制偏移 0 嵌入 + 内联 2 槽 `dependencyLink` 池 + 回收自由链表 |
 | `Computed[int]` | **232 B** | **1 alloc** | 惰性求值，无下游 Live 观察者时零反向指针 |
 | `EffectRef` | **216 B** | **1 alloc** | 内联 `Watch`，无需额外 `Owner` 包装分配 |
-| `DestroyRef` | **24 B** | **1 alloc** | 轻量切片收集器 |
+| `DestroyRef` | **32 B** | **1 alloc** | 轻量切片收集器 |
 | `ReadonlySignal[T]` / `ReadonlyResource[T]` | **16 B（值类型）** | **0 allocs** | `AsReadonly()` 直接按值返回栈上接口视图 |
 
 ### Apple M2（`darwin/arm64`，Go 1.27）实测基准
