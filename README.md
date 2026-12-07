@@ -2,6 +2,10 @@
 
 Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals for Go (1:1 aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`).
 
+📖 **Documentation**:
+- **[详细中文使用指南与架构手册 (`docs/guide.md`)](./docs/guide.md)** — 完整的架构原理、API 详解、并发规范、内存布局与 FAQ
+- **GoDoc Reference (`doc.go` & `example_test.go`)** — Run `go doc github.com/loom-go/signals` for package documentation and runnable examples
+
 ## Highlights
 
 - **Pure Single-Goroutine & Lock-Free Graph**: Zero `Owner` trees, zero `Runtime` singletons, zero `goid` lookups, and zero mutexes on reactive reads, writes, derivations, or effect flushes.
