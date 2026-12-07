@@ -51,10 +51,10 @@ func main() {
 	destroyRef := signals.NewDestroyRef()
 	defer destroyRef.Destroy()
 
-	signals.Effect(func(onCleanup signals.CleanupRegisterFn) {
+	signals.Effect(func() {
 		v := double.Get()
 		fmt.Println("double =", v)
-		onCleanup(func() {
+		signals.OnCleanup(func() {
 			// Runs untracked before next effect execution or on Destroy().
 		})
 	}, signals.EffectOptions{DestroyRef: destroyRef})
@@ -77,7 +77,7 @@ func main() {
 | `NewComputed(fn, opts...)` | Strictly read-only, lazily memoized derivation (`Get()`). Panics on internal signal writes. |
 | `NewLinkedSignal(fn, opts...)` | Writable derived signal that resets automatically when upstream dependencies change. |
 | `NewLinkedSignalWithPrev(src, fn, opts...)` | Writable derived signal receiving previous `{Source, Value}` state across upstream resets. |
-| `Effect(fn, opts...)` | Reactive side-effect returning `*EffectRef` (`Destroy()`), optionally grouped under `*DestroyRef`. |
+| `Effect(fn, opts...)` / `OnCleanup(fn)` | Reactive side-effect returning `*EffectRef` (`Destroy()`), with per-run `OnCleanup` and `*DestroyRef` grouping. |
 | `CreateWatch(fn, schedule, allowWrites)` | Low-level watcher primitive (`Notify()`, `Run()`, `Cleanup()`, `Destroy()`). |
 | `Untrack(fn)` / `UntrackDo(fn)` | Execute reads without recording dependencies on the active consumer. |
 | `Batch(fn)` / `Flush()` | Coalesce multiple writes and drain pending async deliveries + dirty effects in FIFO waves. |

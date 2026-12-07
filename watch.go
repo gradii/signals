@@ -8,9 +8,6 @@ import (
 
 const maxFlushIterations = 100_000
 
-// CleanupRegisterFn registers a cleanup callback to run before the next watch/effect execution or on destroy.
-type CleanupRegisterFn func(cleanupFn func())
-
 // DestroyRef is a lightweight 24-byte teardown collector (aligned with Angular's DestroyRef)
 // for grouping multiple EffectRefs and Resources under a single Destroy() call.
 type DestroyRef struct {
@@ -88,17 +85,32 @@ var (
 	inboxSpare     []func()
 )
 
-func registerCurrentWatchCleanup(cleanupFn func()) {
+// OnCleanup registers cleanupFn to run untracked before the next execution of the
+// currently running Effect or Watch, or when it is destroyed.
+// Multiple OnCleanup calls within a single run are chained in registration order
+// (a single registration incurs 0 extra heap allocations).
+// Panics if called outside synchronous Watch/Effect execution, inside a Computed/LinkedSignal
+// derivation, or inside a cleanup callback itself.
+func OnCleanup(cleanupFn func()) {
+	checkGoroutine("OnCleanup", "")
 	if cleanupFn == nil {
 		return
 	}
+	if inComputedDepth > 0 {
+		panic("signals: OnCleanup cannot be called inside a Computed or LinkedSignal derivation")
+	}
 	w := executingWatch
 	if w == nil {
-		panic("signals: onCleanup can only be called synchronously during Watch or Effect execution")
+		panic("signals: OnCleanup can only be called synchronously during Watch or Effect execution")
 	}
 	if w.hasFlag(flagDisposed) {
-		prev := setActiveConsumer(nil)
-		defer setActiveConsumer(prev)
+		prevConsumer := setActiveConsumer(nil)
+		prevWatch := executingWatch
+		executingWatch = nil
+		defer func() {
+			executingWatch = prevWatch
+			setActiveConsumer(prevConsumer)
+		}()
 		cleanupFn()
 		return
 	}
@@ -113,18 +125,18 @@ func registerCurrentWatchCleanup(cleanupFn func()) {
 	}
 }
 
-// Watch is the low-level reactive watcher primitive (1:1 aligned with Angular's primitives/signals Watch).
+// Watch is the low-level reactive watcher primitive (aligned with Angular's primitives/signals Watch).
 type Watch struct {
 	consumerNode
-	fn        func(onCleanup CleanupRegisterFn)
+	fn        func()
 	schedule  func(w *Watch)
 	cleanupFn func()
 }
 
 // CreateWatch creates a low-level reactive watcher without running or scheduling it initially.
-// Call w.Run() or w.Notify() to initiate tracking.
+// Call w.Run() or w.Notify() to initiate tracking, and call OnCleanup inside fn to register teardowns.
 func CreateWatch(
-	fn func(onCleanup CleanupRegisterFn),
+	fn func(),
 	schedule func(w *Watch),
 	allowSignalWrites bool,
 ) *Watch {
@@ -138,7 +150,7 @@ func CreateWatch(
 }
 
 func (w *Watch) initWatch(
-	fn func(onCleanup CleanupRegisterFn),
+	fn func(),
 	schedule func(w *Watch),
 	allowSignalWrites bool,
 	debugName string,
@@ -199,7 +211,7 @@ func (w *Watch) Run() {
 	}()
 
 	w.runCleanupUntracked()
-	w.fn(registerCurrentWatchCleanup)
+	w.fn()
 }
 
 // Cleanup runs and clears any currently registered cleanup callback on this watcher.
@@ -215,8 +227,13 @@ func (w *Watch) runCleanupUntracked() {
 	}
 	fn := w.cleanupFn
 	w.cleanupFn = nil
-	prev := setActiveConsumer(nil)
-	defer setActiveConsumer(prev)
+	prevConsumer := setActiveConsumer(nil)
+	prevWatch := executingWatch
+	executingWatch = nil
+	defer func() {
+		executingWatch = prevWatch
+		setActiveConsumer(prevConsumer)
+	}()
 	fn()
 }
 
@@ -252,8 +269,9 @@ func (e *EffectRef) Destroy() {
 }
 
 // Effect creates and runs a reactive side-effect that automatically re-executes whenever
-// signals read inside fn change. Signal writes are allowed inside Effect.
-func Effect(fn func(onCleanup CleanupRegisterFn), options ...EffectOptions) *EffectRef {
+// signals read inside fn change. Signal writes are allowed inside Effect; call OnCleanup
+// inside fn to register teardown callbacks.
+func Effect(fn func(), options ...EffectOptions) *EffectRef {
 	if fn == nil {
 		panic("signals: Effect fn cannot be nil")
 	}

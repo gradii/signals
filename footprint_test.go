@@ -33,7 +33,7 @@ func TestMemoryFootprintAndZeroAlloc(t *testing.T) {
 		})
 		assert.Equal(t, 1.0, compAllocs, "NewComputed must allocate strictly 1 heap object")
 
-		statelessEffect := func(_ CleanupRegisterFn) {}
+		statelessEffect := func() {}
 		effAllocs := testing.AllocsPerRun(200, func() {
 			ref := Effect(statelessEffect)
 			ref.Destroy()

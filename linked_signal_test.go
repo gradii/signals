@@ -160,7 +160,7 @@ func TestLinkedSignal(t *testing.T) {
 
 			var ref *EffectRef
 			if withLiveEffect {
-				ref = Effect(func(_ CleanupRegisterFn) { _ = choice.Get() })
+				ref = Effect(func() { _ = choice.Get() })
 			}
 
 			options.Set([]string{"peach", "kiwi", "melon"})
@@ -310,7 +310,7 @@ func TestLinkedSignal(t *testing.T) {
 		})
 
 		var seen []string
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			defer func() {
 				if rec := recover(); rec != nil {
 					seen = append(seen, fmt.Sprint(rec))

@@ -213,7 +213,7 @@ fahrenheit := signals.NewLinkedSignal(
 
 ### 2.5 `Effect`、`DestroyRef` 与底层 `CreateWatch`
 
-#### `Effect` 与清理回调 `onCleanup`
+#### `Effect` 与清理回调 `OnCleanup`
 `Effect` 创建后会**在隐式 `Batch` 中立即同步执行第一次**以收集初始依赖，之后每当依赖的信号发生实质变化时重新执行：
 
 ```go
@@ -222,12 +222,12 @@ defer destroyRef.Destroy() // LIFO 逆序销毁所有绑定的 Effect 与 Resour
 
 query := signals.NewSignal("golang")
 
-ref := signals.Effect(func(onCleanup signals.CleanupRegisterFn) {
+ref := signals.Effect(func() {
     q := query.Get()
     timer := time.NewTimer(300 * time.Millisecond)
 
-    // onCleanup 会在下一次该 Effect 重跑前，或调用 Destroy() 时无追踪地执行一次
-    onCleanup(func() {
+    // OnCleanup 会在下一次该 Effect 重跑前，或调用 Destroy() 时无追踪地执行一次
+    signals.OnCleanup(func() {
         timer.Stop()
     })
 }, signals.EffectOptions{
@@ -239,7 +239,7 @@ _ = ref // 也可随时单独调用 ref.Destroy()
 
 **`Effect` 与 `DestroyRef` 的可靠性保障：**
 - `Effect` 内部**允许**写入其他 `Signal`（`flagAllowWrites`）。首次同步执行包裹在 `Batch` 中，因此自触发的写入会在首次依赖收集完整结束后按 FIFO 波次干净收敛。
-- `onCleanup` 只能在 `Effect` / `Watch` 同步执行期间调用（异步滞后调用会直接 panic）。单次注册保持 **0 额外堆分配**；同一轮内若多次调用 `onCleanup(...)`，所有已注册的清理函数会按顺序链式执行（即使前一个清理函数 panic，后续清理函数依然由 `defer` 保障运行）；若下一次重跑没有再次注册，旧清理函数不会重复触发。
+- `signals.OnCleanup(fn)` 自动绑定到当前同步执行的 `Effect` / `Watch`（支持在可组合 helper 函数与 `UntrackDo` 内部直接调用；在同步执行期外、`Computed`/`LinkedSignal` 派生栈内或清理函数自身内部调用均会直接 panic）。单次注册保持 **0 额外堆分配**；同一轮内若多次调用 `OnCleanup(...)`，所有已注册的清理函数会按顺序链式执行（即使前一个清理函数 panic，后续清理函数依然由 `defer` 保障运行）；若下一次重跑没有再次注册，旧清理函数不会重复触发。
 - 若 `Effect` 在构造期的首次同步执行就发生 panic，运行时会自动将其从已读取的 `Signal` 上解绑销毁，绝不留下无法被调用方清理的“幽灵订阅”。
 - `DestroyRef.Destroy()` 具备**异常隔离**：即使其中某个销毁回调发生 panic，排在后面的其余 `Effect` 断连与 `Resource` Context 取消回调依然会全部执行完毕，最后再重抛第一个捕获到的 panic。
 
@@ -248,7 +248,7 @@ _ = ref // 也可随时单独调用 ref.Destroy()
 
 ```go
 w := signals.CreateWatch(
-    func(onCleanup signals.CleanupRegisterFn) {
+    func() {
         renderComponentView()
     },
     func(dirtyWatch *signals.Watch) {
@@ -275,7 +275,7 @@ msg := signals.NewComputed(func() string {
 })
 
 // 2. 无返回值代码块（常用于 Effect 内读取辅助状态并写入另一 Signal）
-signals.Effect(func(_ signals.CleanupRegisterFn) {
+signals.Effect(func() {
     ev := incomingEvent.Get()
     signals.UntrackDo(func() {
         eventCount.Set(eventCount.Get() + 1) // 读取 eventCount.Get() 不会被外层 Effect 追踪，避免自循环！

@@ -322,7 +322,7 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, "same-payload", res.Value())
 
 		valueEffectRuns := 0
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			_ = res.Value()
 			valueEffectRuns++
 		})
@@ -432,7 +432,7 @@ func TestResource(t *testing.T) {
 		})
 
 		observed := -1
-		_ = Effect(func(_ CleanupRegisterFn) {
+		_ = Effect(func() {
 			observed = total.Get()
 		}, EffectOptions{DestroyRef: destroyRef})
 

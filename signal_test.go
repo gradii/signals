@@ -157,7 +157,7 @@ func TestSignals(t *testing.T) {
 			return Vec3{p.X * 2, p.Y * 2, p.Z * 2}
 		})
 		var rendered Vec3
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			rendered = scaled.Get()
 		})
 		defer ref.Destroy()
@@ -188,7 +188,7 @@ func BenchmarkZeroAllocVec3Pipeline(b *testing.B) {
 		return Vec3{p.X * 2, p.Y * 2, p.Z * 2}
 	})
 	var sink Vec3
-	ref := Effect(func(_ CleanupRegisterFn) {
+	ref := Effect(func() {
 		sink = scaled.Get()
 	})
 	defer ref.Destroy()
@@ -220,7 +220,7 @@ func BenchmarkCleanComputedGet(b *testing.B) {
 	s := NewSignal(21)
 	c := NewComputed(func() int { return s.Get() * 2 })
 	var sink int
-	ref := Effect(func(_ CleanupRegisterFn) {
+	ref := Effect(func() {
 		sink = c.Get()
 	})
 	defer ref.Destroy()

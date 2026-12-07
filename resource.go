@@ -359,9 +359,7 @@ func newResourceImpl[R, T any](
 		return res
 	}
 
-	res.effectRef = Effect(func(_ CleanupRegisterFn) {
-		res.runLoadEffect()
-	})
+	res.effectRef = Effect(res.runLoadEffect)
 
 	if opts.DestroyRef != nil {
 		opts.DestroyRef.OnDestroy(res.Destroy)

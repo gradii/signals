@@ -51,10 +51,10 @@ func main() {
 	destroyRef := signals.NewDestroyRef()
 	defer destroyRef.Destroy()
 
-	signals.Effect(func(onCleanup signals.CleanupRegisterFn) {
+	signals.Effect(func() {
 		v := double.Get()
 		fmt.Println("double =", v)
-		onCleanup(func() {
+		signals.OnCleanup(func() {
 			// 在下一次 Effect 重跑前或 Destroy() 时无追踪执行。
 		})
 	}, signals.EffectOptions{DestroyRef: destroyRef})
@@ -77,7 +77,7 @@ func main() {
 | `NewComputed(fn, opts...)` | 严格只读、惰性记忆化派生状态（`Get()`）。内部任何信号写入均会直接 panic。 |
 | `NewLinkedSignal(fn, opts...)` | 随上游依赖变化自动重置、期间允许手动 `Set`/`Update` 覆盖的可写派生信号。 |
 | `NewLinkedSignalWithPrev(src, fn, opts...)` | 接收上一次 `{Source, Value}` 快照的历史感知型可写派生信号。 |
-| `Effect(fn, opts...)` | 响应式副作用，返回 `*EffectRef`（`Destroy()`），支持绑定 `*DestroyRef` 统一销毁。 |
+| `Effect(fn, opts...)` / `OnCleanup(fn)` | 响应式副作用，返回 `*EffectRef`（`Destroy()`），通过 `OnCleanup` 注册清理并支持绑定 `*DestroyRef` 统一销毁。 |
 | `CreateWatch(fn, schedule, allowWrites)` | 面向自定义渲染器/框架的底层观察者原语（`Notify()`、`Run()`、`Cleanup()`、`Destroy()`）。 |
 | `Untrack(fn)` / `UntrackDo(fn)` | 在不向当前活跃消费者注册依赖的前提下执行读取操作。 |
 | `Batch(fn)` / `Flush()` | 批量合并多次写入，并在所属协程按 FIFO 波次排空异步信箱与所有脏 `Effect`。 |

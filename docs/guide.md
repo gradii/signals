@@ -213,7 +213,7 @@ fahrenheit := signals.NewLinkedSignal(
 
 ### 2.5 `Effect`, `DestroyRef`, & Low-Level `CreateWatch`
 
-#### `Effect` & `onCleanup`
+#### `Effect` & `OnCleanup`
 `Effect` runs **synchronously once inside an implicit `Batch`** upon creation to establish its initial dependencies, and re-executes whenever tracked dependencies change:
 
 ```go
@@ -222,12 +222,12 @@ defer destroyRef.Destroy() // Destroys all bound Effects and Resources in LIFO o
 
 query := signals.NewSignal("golang")
 
-ref := signals.Effect(func(onCleanup signals.CleanupRegisterFn) {
+ref := signals.Effect(func() {
     q := query.Get()
     timer := time.NewTimer(300 * time.Millisecond)
 
     // Runs untracked before the next execution of this Effect, or when Destroy() is called
-    onCleanup(func() {
+    signals.OnCleanup(func() {
         timer.Stop()
     })
 }, signals.EffectOptions{
@@ -239,7 +239,7 @@ _ = ref // Can also be torn down individually at any time via ref.Destroy()
 
 **Reliability Guarantees:**
 - Signal writes **are allowed** inside `Effect` (`flagAllowWrites`). Wrapping the initial synchronous run in `Batch` ensures self-writes settle cleanly in FIFO waves after dependency tracking completes.
-- `onCleanup` must be called synchronously during `Effect` / `Watch` execution (calling a saved `onCleanup` function asynchronously outside execution panics). Registering a single cleanup allocates **0 extra heap objects**; calling `onCleanup` multiple times within the same run chains all registered cleanups in order (with `defer` protection so later cleanups still run even if an earlier one panics).
+- `signals.OnCleanup(fn)` binds to the currently executing `Effect` / `Watch` (including inside composable helper functions and `UntrackDo` blocks, while panicking if called outside synchronous execution, inside a `Computed`/`LinkedSignal` derivation, or inside a cleanup callback itself). Registering a single cleanup allocates **0 extra heap objects**; calling `OnCleanup` multiple times within the same run chains all registered cleanups in order (with `defer` protection so later cleanups still run even if an earlier one panics).
 - If an `Effect` panics during its initial constructor run, it automatically detaches from all signals read prior to the panic so no unreachable zombie subscriber leaks.
 - `DestroyRef.Destroy()` isolates panics across callbacks: even if one teardown panics, all remaining `Effect` disconnections and `Resource` context cancellations still execute before the first panic is re-thrown.
 
@@ -248,7 +248,7 @@ When building custom component renderers with per-component dirty queues instead
 
 ```go
 w := signals.CreateWatch(
-    func(onCleanup signals.CleanupRegisterFn) {
+    func() {
         renderComponentView()
     },
     func(dirtyWatch *signals.Watch) {
@@ -275,7 +275,7 @@ msg := signals.NewComputed(func() string {
 })
 
 // 2. Void callback block (commonly used in Effect to read-modify-write another Signal without self-tracking)
-signals.Effect(func(_ signals.CleanupRegisterFn) {
+signals.Effect(func() {
     ev := incomingEvent.Get()
     signals.UntrackDo(func() {
         eventCount.Set(eventCount.Get() + 1) // Does not subscribe the outer Effect to eventCount

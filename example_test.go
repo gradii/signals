@@ -75,10 +75,10 @@ func ExampleEffect() {
 
 	step := signals.NewSignal(1)
 
-	signals.Effect(func(onCleanup signals.CleanupRegisterFn) {
+	signals.Effect(func() {
 		v := step.Get()
 		fmt.Printf("run: %d\n", v)
-		onCleanup(func() {
+		signals.OnCleanup(func() {
 			fmt.Printf("cleanup: %d\n", v)
 		})
 	}, signals.EffectOptions{DestroyRef: destroyRef})
@@ -95,7 +95,7 @@ func ExampleBatch() {
 	a := signals.NewSignal(1)
 	b := signals.NewSignal(10)
 
-	ref := signals.Effect(func(_ signals.CleanupRegisterFn) {
+	ref := signals.Effect(func() {
 		fmt.Println("sum =", a.Get()+b.Get())
 	})
 	defer ref.Destroy()
@@ -139,7 +139,7 @@ func ExampleScheduleAsync() {
 	defer signals.SetScheduler(prev)
 
 	status := signals.NewSignal("idle")
-	ref := signals.Effect(func(_ signals.CleanupRegisterFn) {
+	ref := signals.Effect(func() {
 		fmt.Println("status:", status.Get())
 	})
 	defer ref.Destroy()

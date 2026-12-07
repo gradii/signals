@@ -9,7 +9,7 @@ import (
 )
 
 func setupDestroyedEffectWeakRef(source *Signal[int]) weak.Pointer[EffectRef] {
-	ref := Effect(func(_ CleanupRegisterFn) {
+	ref := Effect(func() {
 		_ = source.Get()
 	})
 	wp := weak.Make(ref)

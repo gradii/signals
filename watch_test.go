@@ -11,7 +11,7 @@ import (
 func TestWatchAndEffects(t *testing.T) {
 	t.Run("should create and run once, even without dependencies", func(t *testing.T) {
 		runs := 0
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			runs++
 		})
 		defer ref.Destroy()
@@ -21,7 +21,7 @@ func TestWatchAndEffects(t *testing.T) {
 	t.Run("should schedule and run on signal dependency change", func(t *testing.T) {
 		count := NewSignal(0)
 		var runLog []int
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			runLog = append(runLog, count.Get())
 		})
 		defer ref.Destroy()
@@ -38,7 +38,7 @@ func TestWatchAndEffects(t *testing.T) {
 		useA := NewSignal(true)
 
 		var runLog []int
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			if useA.Get() {
 				runLog = append(runLog, countA.Get())
 			} else {
@@ -66,7 +66,7 @@ func TestWatchAndEffects(t *testing.T) {
 		source := NewSignal(0)
 		isEven := NewComputed(func() bool { return source.Get()%2 == 0 })
 		updateCounter := 0
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			_ = isEven.Get()
 			updateCounter++
 		})
@@ -88,11 +88,11 @@ func TestWatchAndEffects(t *testing.T) {
 		source := NewSignal(0)
 		var seen []int
 
-		ref := Effect(func(onCleanup CleanupRegisterFn) {
+		ref := Effect(func() {
 			v := source.Get()
 			seen = append(seen, v)
 			if v == 0 {
-				onCleanup(func() {
+				OnCleanup(func() {
 					seen = nil
 				})
 			}
@@ -113,10 +113,10 @@ func TestWatchAndEffects(t *testing.T) {
 		secret := NewSignal(100)
 		runs := 0
 
-		ref := Effect(func(onCleanup CleanupRegisterFn) {
+		ref := Effect(func() {
 			runs++
 			_ = trigger.Get()
-			onCleanup(func() {
+			OnCleanup(func() {
 				_ = secret.Get()
 			})
 		})
@@ -136,7 +136,7 @@ func TestWatchAndEffects(t *testing.T) {
 		trigger := NewSignal(false)
 
 		executed := 0
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			if executed == 0 {
 				_ = decoy.Get()
 			}
@@ -162,7 +162,7 @@ func TestWatchAndEffects(t *testing.T) {
 		trigger := NewSignal(0)
 
 		executed := 0
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			if executed == 0 {
 				_ = a.Get()
 				a.Update(func(v int) int { return v + 1 })
@@ -182,7 +182,7 @@ func TestWatchAndEffects(t *testing.T) {
 		ranScheduler := false
 		var w *Watch
 		w = CreateWatch(
-			func(_ CleanupRegisterFn) {
+			func() {
 				_ = source.Get()
 			},
 			func(_ *Watch) {
@@ -206,10 +206,10 @@ func TestWatchAndEffects(t *testing.T) {
 		cleanupRuns := 0
 
 		w := CreateWatch(
-			func(onCleanup CleanupRegisterFn) {
+			func() {
 				watchRuns++
 				_ = counter.Get()
-				onCleanup(func() { cleanupRuns++ })
+				OnCleanup(func() { cleanupRuns++ })
 			},
 			func(_ *Watch) { scheduleCount++ },
 			false,
@@ -256,9 +256,9 @@ func TestWatchAndEffects(t *testing.T) {
 		var observed []int
 		cleanups := 0
 
-		_ = Effect(func(onCleanup CleanupRegisterFn) {
+		_ = Effect(func() {
 			observed = append(observed, a.Get()+b.Get())
-			onCleanup(func() { cleanups++ })
+			OnCleanup(func() { cleanups++ })
 		}, EffectOptions{DestroyRef: d, DebugName: "sumEffect"})
 
 		assert.Equal(t, []int{11}, observed)
@@ -302,7 +302,7 @@ func TestWatchAndEffects(t *testing.T) {
 		src := NewSignal(0)
 		var ran1, ran2, ran3 []int
 
-		ref1 := Effect(func(_ CleanupRegisterFn) {
+		ref1 := Effect(func() {
 			v := src.Get()
 			if v == 1 {
 				panic("effect1 boom")
@@ -311,12 +311,12 @@ func TestWatchAndEffects(t *testing.T) {
 		})
 		defer ref1.Destroy()
 
-		ref2 := Effect(func(_ CleanupRegisterFn) {
+		ref2 := Effect(func() {
 			ran2 = append(ran2, src.Get())
 		})
 		defer ref2.Destroy()
 
-		ref3 := Effect(func(_ CleanupRegisterFn) {
+		ref3 := Effect(func() {
 			ran3 = append(ran3, src.Get())
 		})
 		defer ref3.Destroy()
@@ -394,7 +394,7 @@ func TestWatchAndEffects(t *testing.T) {
 		s := NewSignal(0)
 		initRuns := 0
 		assert.PanicsWithValue(t, "ctor boom", func() {
-			_ = Effect(func(_ CleanupRegisterFn) {
+			_ = Effect(func() {
 				initRuns++
 				_ = s.Get()
 				panic("ctor boom")
@@ -412,7 +412,7 @@ func TestWatchAndEffects(t *testing.T) {
 		linked := NewLinkedSignal(func() int { return 1 })
 		var seen []int
 
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			func() {
 				defer func() { _ = recover() }()
 				mut.Update(func(int) int { panic("update boom") })
@@ -453,13 +453,13 @@ func TestWatchAndEffects(t *testing.T) {
 		// Now queue 2 dirty effects where the first panics: Flush unwind must re-notify customScheduler for the remaining effect.
 		src := NewSignal(0)
 		var secondRan []int
-		e1 := Effect(func(_ CleanupRegisterFn) {
+		e1 := Effect(func() {
 			if src.Get() == 1 {
 				panic("tick1 panic")
 			}
 		})
 		defer e1.Destroy()
-		e2 := Effect(func(_ CleanupRegisterFn) {
+		e2 := Effect(func() {
 			secondRan = append(secondRan, src.Get())
 		})
 		defer e2.Destroy()
@@ -477,34 +477,68 @@ func TestWatchAndEffects(t *testing.T) {
 		assert.Equal(t, []int{0, 1}, secondRan)
 	})
 
-	t.Run("multiple onCleanup registrations chain without overwriting, self-destroy runs late cleanup, and async onCleanup panics", func(t *testing.T) {
+	t.Run("multiple OnCleanup registrations chain, nested Effects/helpers/UntrackDo bind accurately, and invalid contexts panic", func(t *testing.T) {
 		s := NewSignal(1)
 		var cleanLog []string
-		var leakedRegister CleanupRegisterFn
+
+		registerHelper := func(label string) {
+			OnCleanup(func() { cleanLog = append(cleanLog, label) })
+		}
 
 		var ref *EffectRef
-		ref = Effect(func(onCleanup CleanupRegisterFn) {
-			leakedRegister = onCleanup
+		ref = Effect(func() {
 			v := s.Get()
 			if v == 1 {
-				onCleanup(func() { cleanLog = append(cleanLog, "c1") })
-				onCleanup(func() { cleanLog = append(cleanLog, "c2") })
-				onCleanup(func() { cleanLog = append(cleanLog, "c3") })
+				registerHelper("c1")
+				UntrackDo(func() {
+					OnCleanup(func() { cleanLog = append(cleanLog, "c2") })
+				})
+				// Nested Effect binds its own OnCleanup independently without clobbering outer Effect!
+				child := Effect(func() {
+					OnCleanup(func() { cleanLog = append(cleanLog, "child") })
+				})
+				OnCleanup(child.Destroy)
+				OnCleanup(func() { cleanLog = append(cleanLog, "c3") })
 				return
 			}
 			// Self-destroy mid-run, then register another cleanup afterwards:
 			ref.Destroy()
-			onCleanup(func() { cleanLog = append(cleanLog, "post-destroy") })
+			OnCleanup(func() { cleanLog = append(cleanLog, "post-destroy") })
 		})
 		defer ref.Destroy()
 
-		// Calling saved onCleanup outside synchronous Watch/Effect execution must panic!
+		// Calling OnCleanup outside synchronous Watch/Effect execution must panic!
 		assert.Panics(t, func() {
-			leakedRegister(func() {})
+			OnCleanup(func() {})
 		})
 
 		s.Set(2)
-		assert.Equal(t, []string{"c1", "c2", "c3", "post-destroy"}, cleanLog)
+		assert.Equal(t, []string{"c1", "c2", "child", "c3", "post-destroy"}, cleanLog)
+
+		// Calling OnCleanup inside a Computed pulled by a running Effect must panic!
+		badComp := NewComputed(func() int {
+			OnCleanup(func() { cleanLog = append(cleanLog, "bad") })
+			return s.Get()
+		})
+		assert.Panics(t, func() {
+			r := Effect(func() {
+				_ = badComp.Get()
+			})
+			r.Destroy()
+		})
+
+		// Calling OnCleanup inside a cleanup callback itself must panic!
+		trigger := NewSignal(0)
+		nestedCleanupRef := Effect(func() {
+			_ = trigger.Get()
+			OnCleanup(func() {
+				assert.Panics(t, func() {
+					OnCleanup(func() {})
+				})
+			})
+		})
+		trigger.Set(1)
+		nestedCleanupRef.Destroy()
 	})
 
 	t.Run("CreateWatch destroying itself inside schedule hook does not skip sibling watchers", func(t *testing.T) {
@@ -513,12 +547,12 @@ func TestWatchAndEffects(t *testing.T) {
 
 		var w1 *Watch
 		w1 = CreateWatch(
-			func(_ CleanupRegisterFn) { _ = s.Get() },
+			func() { _ = s.Get() },
 			func(_ *Watch) { w1.Destroy() },
 			false,
 		)
 		w2 := CreateWatch(
-			func(_ CleanupRegisterFn) { _ = s.Get() },
+			func() { _ = s.Get() },
 			func(_ *Watch) { w2Notified++ },
 			false,
 		)

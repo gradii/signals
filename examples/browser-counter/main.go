@@ -13,7 +13,7 @@ func main() {
 
 	count := signals.NewSignal(0)
 
-	signals.Effect(func(_ signals.CleanupRegisterFn) {
+	signals.Effect(func() {
 		doc.Call("getElementById", "count").Set("textContent", count.Get())
 	})
 

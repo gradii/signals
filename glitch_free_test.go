@@ -47,7 +47,7 @@ func TestGlitchFree(t *testing.T) {
 		})
 
 		var effectObserved []int
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			effectObserved = append(effectObserved, combined.Get())
 		})
 		defer ref.Destroy()
@@ -72,7 +72,7 @@ func TestGlitchFree(t *testing.T) {
 		}
 
 		var observed int
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			observed = cur.Get()
 		})
 		defer ref.Destroy()
@@ -88,7 +88,7 @@ func TestGlitchFree(t *testing.T) {
 		comp := NewComputed(func() int {
 			return a.Get() + b.Get() + a.Get() + b.Get() + a.Get()
 		})
-		ref := Effect(func(_ CleanupRegisterFn) { _ = comp.Get() })
+		ref := Effect(func() { _ = comp.Get() })
 		defer ref.Destroy()
 
 		assert.Equal(t, 7, comp.Get())

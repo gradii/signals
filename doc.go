@@ -34,9 +34,9 @@
 //     that automatically resets when upstream dependencies change while
 //     supporting manual [LinkedSignal.Set] and [LinkedSignal.Update] overrides
 //     in between.
-//   - [Effect] and [CreateWatch]: Reactive side-effects and low-level framework
-//     watchers with automatic per-run cleanup registration ([CleanupRegisterFn])
-//     and collective teardown via [DestroyRef].
+//   - [Effect], [CreateWatch], and [OnCleanup]: Reactive side-effects and
+//     low-level framework watchers with per-run cleanup registration via
+//     [OnCleanup] and collective teardown via [DestroyRef].
 //   - [Untrack] and [UntrackDo]: Execute reads without recording dependencies
 //     on the currently active reactive consumer.
 //   - [Batch], [Flush], and [SetScheduler]: Coalesce multiple writes and

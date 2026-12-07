@@ -34,7 +34,7 @@ func TestUntrack(t *testing.T) {
 		src := NewSignal(1)
 		sink := NewSignal(0)
 
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			v := src.Get()
 			UntrackDo(func() {
 				sink.Set(v * 10)

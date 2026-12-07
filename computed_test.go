@@ -212,7 +212,7 @@ func TestComputed(t *testing.T) {
 
 		var log string
 		w := CreateWatch(
-			func(_ CleanupRegisterFn) { log += derived.Get() },
+			func() { log += derived.Get() },
 			func(_ *Watch) { scheduleCount++ },
 			false,
 		)
@@ -402,7 +402,7 @@ func TestComputed(t *testing.T) {
 		})
 
 		var effectSeen []string
-		ref := Effect(func(_ CleanupRegisterFn) {
+		ref := Effect(func() {
 			defer func() {
 				if rec := recover(); rec != nil {
 					effectSeen = append(effectSeen, fmt.Sprint(rec))
