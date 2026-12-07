@@ -38,6 +38,7 @@ func (d *DestroyRef) OnDestroy(fn func()) {
 }
 
 // Destroy runs all registered teardown callbacks once in reverse registration order (LIFO).
+// If one or more callbacks panic, all remaining callbacks still execute before re-panicking the first panic.
 func (d *DestroyRef) Destroy() {
 	enterGoroutine("DestroyRef.Destroy", "")
 	defer leaveGoroutine()
@@ -48,8 +49,22 @@ func (d *DestroyRef) Destroy() {
 	d.destroyed = true
 	fns := d.fns
 	d.fns = nil
+
+	var firstPanic any
+	panicked := false
 	for i := len(fns) - 1; i >= 0; i-- {
-		fns[i]()
+		func(fn func()) {
+			defer func() {
+				if rec := recover(); rec != nil && !panicked {
+					panicked = true
+					firstPanic = rec
+				}
+			}()
+			fn()
+		}(fns[i])
+	}
+	if panicked {
+		panic(firstPanic)
 	}
 }
 
@@ -236,7 +251,15 @@ func Effect(fn func(onCleanup CleanupRegisterFn), options ...EffectOptions) *Eff
 	}
 
 	// Wrap initial synchronous run in Batch so any self-writes settle cleanly after dependency tracking finishes.
+	// If the initial run panics before Effect returns, detach the watcher so no unreachable zombie consumer leaks.
+	completed := false
+	defer func() {
+		if !completed {
+			ref.w.Destroy()
+		}
+	}()
 	Batch(ref.w.Run)
+	completed = true
 	return ref
 }
 
@@ -362,7 +385,22 @@ func drainInbox() {
 	hasInbox.Store(false)
 	inboxMu.Unlock()
 
+	consumed := 0
 	defer func() {
+		if consumed < len(batch) {
+			rem := batch[consumed:]
+			inboxMu.Lock()
+			if len(inboxActive) == 0 {
+				inboxActive = append(inboxActive[:0], rem...)
+			} else {
+				combined := make([]func(), 0, len(rem)+len(inboxActive))
+				combined = append(combined, rem...)
+				combined = append(combined, inboxActive...)
+				inboxActive = combined
+			}
+			hasInbox.Store(true)
+			inboxMu.Unlock()
+		}
 		clear(batch)
 		inboxMu.Lock()
 		if cap(batch) > cap(inboxSpare) {
@@ -374,7 +412,8 @@ func drainInbox() {
 	prev := setActiveConsumer(nil)
 	defer setActiveConsumer(prev)
 
-	for _, fn := range batch {
+	for i, fn := range batch {
+		consumed = i + 1
 		fn()
 	}
 }
@@ -423,14 +462,28 @@ func Flush() {
 		effectSpare = nil
 
 		func() {
+			consumed := 0
 			defer func() {
+				if consumed < len(batch) {
+					rem := batch[consumed:]
+					if len(effectActive) == 0 {
+						effectActive = append(effectActive[:0], rem...)
+					} else {
+						combined := make([]*Watch, 0, len(rem)+len(effectActive))
+						combined = append(combined, rem...)
+						combined = append(combined, effectActive...)
+						effectActive = combined
+					}
+					scheduled = true
+				}
 				clear(batch)
 				if cap(batch) > cap(effectSpare) {
 					effectSpare = batch[:0]
 				}
 			}()
 
-			for _, w := range batch {
+			for i, w := range batch {
+				consumed = i + 1
 				w.removeFlag(flagInQueue)
 				if w.hasFlag(flagDisposed) {
 					continue

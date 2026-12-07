@@ -13,18 +13,18 @@ type signalReader[T any] interface {
 	String() string
 }
 
-// ReadonlySignal is a read-only projection of a writable Signal or LinkedSignal.
+// ReadonlySignal is a zero-allocation read-only value projection of a writable Signal or LinkedSignal.
 type ReadonlySignal[T any] struct {
 	reader signalReader[T]
 }
 
 // Get returns the current value of the underlying signal, tracking the dependency if within a reactive context.
-func (r *ReadonlySignal[T]) Get() T {
+func (r ReadonlySignal[T]) Get() T {
 	return r.reader.Get()
 }
 
 // String formats the current signal value and optional DebugName.
-func (r *ReadonlySignal[T]) String() string {
+func (r ReadonlySignal[T]) String() string {
 	return r.reader.String()
 }
 
@@ -87,17 +87,19 @@ func (s *Signal[T]) Update(updater func(current T) T) {
 
 	assertWritesAllowed()
 
-	prev := setActiveConsumer(nil)
-	next := updater(s.value)
-	setActiveConsumer(prev)
+	next := func() T {
+		prev := setActiveConsumer(nil)
+		defer setActiveConsumer(prev)
+		return updater(s.value)
+	}()
 
 	s.Set(next)
 }
 
-// AsReadonly returns a read-only view of this Signal.
-func (s *Signal[T]) AsReadonly() *ReadonlySignal[T] {
+// AsReadonly returns a zero-allocation read-only view of this Signal.
+func (s *Signal[T]) AsReadonly() ReadonlySignal[T] {
 	checkGoroutine("Signal.AsReadonly", s.debugName)
-	return &ReadonlySignal[T]{reader: s}
+	return ReadonlySignal[T]{reader: s}
 }
 
 // String formats the current signal value and optional DebugName.

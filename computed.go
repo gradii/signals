@@ -80,6 +80,10 @@ func (c *Computed[T]) recomputeValue() {
 	var caughtErr any
 
 	func() {
+		inComputedDepth++
+		defer func() {
+			inComputedDepth--
+		}()
 		defer consumerAfterComputation(&c.consumerNode, prevConsumer)
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -103,9 +107,7 @@ func (c *Computed[T]) recomputeValue() {
 		c.err = caughtErr
 		c.state = stateErrored
 		c.removeFlag(flagUnset)
-		if oldState == stateValue {
-			c.version++
-		}
+		c.version++
 		return
 	}
 

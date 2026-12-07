@@ -301,4 +301,27 @@ func TestLinkedSignal(t *testing.T) {
 		assert.InDelta(t, -459.67, fahrenheit.Get(), 1e-6)
 		assert.InDelta(t, 0.0, celsius.Get(), 1e-6)
 	})
+
+	t.Run("should bump version on consecutive panics so recovering consumers observe updated error", func(t *testing.T) {
+		step := NewSignal(1)
+		failing := NewLinkedSignal(func() int {
+			panic(fmt.Sprintf("linked-err-%d", step.Get()))
+		})
+
+		var seen []string
+		ref := Effect(func(_ CleanupRegisterFn) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					seen = append(seen, fmt.Sprint(rec))
+				}
+			}()
+			_ = failing.Get()
+		})
+		defer ref.Destroy()
+
+		assert.Equal(t, []string{"linked-err-1"}, seen)
+
+		step.Set(2)
+		assert.Equal(t, []string{"linked-err-1", "linked-err-2"}, seen)
+	})
 }

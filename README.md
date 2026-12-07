@@ -1,265 +1,122 @@
-<h1 align="center"><code>sig</code></h1>
+# signals
 
-<p align="center">Reactive signals in Go</p>
+Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals for Go (1:1 aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`).
 
-```go
-count := sig.NewSignal(0)
+## Highlights
 
-sig.NewEffect(func() {
-    fmt.Println("changed", count.Read())
-})
+- **Pure Single-Goroutine & Lock-Free Graph**: Zero `Owner` trees, zero `Runtime` singletons, zero `goid` lookups, and zero mutexes on reactive reads, writes, derivations, or effect flushes.
+- **Glitch-Free Two-Phase Push-Pull**: Eager dirty-flag propagation paired with lazy versioned (`version` + `graphEpoch`) polling guarantees diamond-consistent derived values without redundant recomputations.
+- **Automatic Non-Live GC**: `Computed` and `LinkedSignal` nodes only attach reverse subscriber links while actively observed by a live `Watch` / `Effect`; unreferenced derived signals are garbage-collected automatically with no `Dispose()` required.
+- **Cache-Line Compact & Zero Steady-State Allocations**:
+  - `Signal[int]`: **64 B** (1 cache line, 1 heap allocation)
+  - `Computed[int]`: **232 B** (1 heap allocation)
+  - `EffectRef`: **216 B** (1 heap allocation)
+  - Steady-state `Signal.Set`, `Computed.Get`, `LinkedSignal` resets, `AsReadonly()`, and `Flush()`: **`0 B/op, 0 allocs/op`**
+- **Concurrent Background I/O via `Resource` & `ScheduleAsync`**: Offload async work to background goroutines with automatic `context.Context` cancellation and single-mutex double-buffered delivery back to the owning goroutine's `Flush()`.
+- **WebAssembly Ready**: Builds cleanly on native platforms and `GOOS=js GOARCH=wasm`.
 
-count.Write(10)
+## Installation
+
+```bash
+go get github.com/loom-go/signals
 ```
 
-## Features
-
-- Signals, effects, computed values (memos), contexts, batching, untrack, and owners
-- Automatic dependency tracking
-- Per-goroutine runtime isolation
-- Height-based priority scheduling
-- Topological ordering
-- Infinite loop detection
-- Staleness detection
-- Zero dependency
-
-Coming soon:
-
-- Async computed values
-
-## Introduction
-
-`sig` is based on the very latest from the SolidJS team ([sou](https://github.com/solidjs/signals)-[rc](https://x.com/RyanCarniato/status/1986922658232156382?s=20)-[e](https://x.com/RyanCarniato/status/1991922576541823275?s=20)-[s](https://github.com/milomg/r3)). It aims to be a fully fledged signal-based reactive model with async first support, that can be embedded anywhere.
-
-> Note: `sig` is purpose built for framework authors to add reactivity in their tool. For a more user-friendly and SolidJS-like API, see [loom/signals](https://github.com/AnatoleLucet/loom/tree/main/core/signals).
-
-## TODOs
-
-<details>
-<summary>☑️ signals</summary>
+## Quick Start
 
 ```go
-count := sig.NewSignal(0)
-fmt.Println(count.Read())
+package main
 
-count.Write(10)
-fmt.Println(count.Read())
+import (
+	"fmt"
 
-// Output
-// 0
-// 10
+	"github.com/loom-go/signals"
+)
+
+func main() {
+	// Optional: pin strict single-goroutine ownership checks under -race or -tags=sigdebug (no-op in release builds).
+	signals.BindGoroutine()
+
+	count := signals.NewSignal(1)
+	double := signals.NewComputed(func() int {
+		return count.Get() * 2
+	})
+
+	destroyRef := signals.NewDestroyRef()
+	defer destroyRef.Destroy()
+
+	signals.Effect(func(onCleanup signals.CleanupRegisterFn) {
+		v := double.Get()
+		fmt.Println("double =", v)
+		onCleanup(func() {
+			// Runs before next effect execution or on Destroy().
+		})
+	}, signals.EffectOptions{DestroyRef: destroyRef})
+
+	signals.Batch(func() {
+		count.Set(2)
+		count.Update(func(c int) int { return c + 3 })
+	})
+	// Output:
+	// double = 2
+	// double = 10
+}
 ```
 
-</details>
+## Core API
 
-<details>
-<summary>☑️ computed</summary>
+| Primitive | Description |
+| --- | --- |
+| `NewSignal(initial, opts...)` | Writable reactive value (`Get()`, `Set(v)`, `Update(fn)`, `AsReadonly()`). |
+| `NewComputed(fn, opts...)` | Strictly read-only, lazily memoized derivation (`Get()`). Panics on internal signal writes. |
+| `NewLinkedSignal(fn, opts...)` | Writable derived signal that resets automatically when upstream dependencies change. |
+| `NewLinkedSignalWithPrev(src, fn, opts...)` | Writable derived signal receiving previous `{Source, Value}` state across upstream resets. |
+| `Effect(fn, opts...)` | Reactive side-effect returning `*EffectRef` (`Destroy()`), optionally grouped under `*DestroyRef`. |
+| `CreateWatch(fn, schedule, allowWrites)` | Low-level watcher primitive (`Notify()`, `Run()`, `Cleanup()`, `Destroy()`). |
+| `Untrack(fn)` / `UntrackDo(fn)` | Execute reads without recording dependencies on the active consumer. |
+| `Batch(fn)` / `Flush()` | Coalesce multiple writes and drain pending async deliveries + dirty effects in FIFO waves. |
+| `SetScheduler(onSchedule)` | Hook `Flush()` into an external UI, WASM, or game frame loop (`onSchedule(Flush)`). |
+| `ScheduleAsync(fn)` | Thread-safe inbox to post mutations from background goroutines to run during the next `Flush()`. |
+| `NewResource` / `NewResourceWithOpt` | Reactive async loader running in a background goroutine with automatic `context.Context` cancellation. |
+
+## Concurrency & Event-Loop Integration
+
+`signals` follows a strict **single-goroutine ownership contract**:
+
+1. **Never** call `Get()`, `Set()`, `Update()`, `Effect()`, or `Flush()` directly from another goroutine.
+2. **Reading in background goroutines**: read plain Go values on the owning goroutine first (or inside a `Resource` `params` function) and pass those plain values into the worker goroutine.
+3. **Writing from background goroutines**: use `NewResource` or enqueue a callback via `signals.ScheduleAsync(func() { sig.Set(val) })`, which executes safely on the owning goroutine when `signals.Flush()` runs.
 
 ```go
-count := sig.NewSignal(1)
-double := sig.NewComputed(func() int {
-    fmt.Println("doubling")
-    return count.Read()*2
+wake := make(chan struct{}, 1)
+signals.SetScheduler(func(_ func()) {
+	select {
+	case wake <- struct{}{}:
+	default:
+	}
 })
-fmt.Println(count.Read())
-fmt.Println(double.Read())
 
-count.Write(10)
-fmt.Println(count.Read())
-fmt.Println(double.Read())
+userID := signals.NewSignal(42)
+profile := signals.NewResource(
+	userID.Get, // Tracked synchronously on the owning goroutine
+	func(ctx context.Context, id int) (string, error) {
+		// Runs concurrently in a background goroutine; ctx cancels automatically if userID changes!
+		return fetchUserProfile(ctx, id)
+	},
+	signals.ResourceOptions[string]{DefaultValue: "loading..."},
+)
+defer profile.Destroy()
 
-// Output:
-// doubling
-// 1
-// 2
-// doubling
-// 10
-// 20
+// In your main event / render loop:
+for {
+	select {
+	case <-wake:
+		signals.Flush()
+	case <-quit:
+		return
+	}
+}
 ```
 
-</details>
+## Debug Ownership Guard (`-race` / `-tags=sigdebug`)
 
-<details>
-<summary>☑️ effects</summary>
-
-```go
-count := sig.NewSignal(1)
-fmt.Println(count.Read())
-
-sig.NewEffect(func() {
-    fmt.Println(count.Read()*2)
-})
-
-count.Write(10)
-fmt.Println(count.Read())
-
-// Output:
-// 1
-// 2
-// 20 -- note that effects run immediately on setCount(). this is different than Solid's reactive system (see Batch() for alternatives)
-// 10
-```
-
-</details>
-
-<details>
-<summary>☑️ batch</summary>
-
-```go
-count := sig.NewSignal(1)
-fmt.Println(count.Read())
-
-sig.NewEffect(func() {
-    fmt.Println(count.Read()*2)
-})
-
-sig.NewBatch(func () {
-    count.Write(10)
-    fmt.Println(count.Read())
-})
-
-// Output:
-// 1
-// 2
-// 10
-// 20 -- now with batch, effects are defered to the end of the batch, so 10 is logged before 20.
-//       batch can also be used to update a state multiple times while making sure its effects are only run once.
-```
-
-</details>
-
-<details>
-<summary>☑️ owner</summary>
-
-```go
-// mainly used by framework authors to "own" a reactive context and dispose it when appropriate
-owner := sig.NewOwner()
-owner.OnError(func (err any) {
-    fmt.Println("recovered:", err)
-})
-
-err := owner.Run(func() error {
-    count := sig.NewSignal(1)
-    fmt.Println(count.Read())
-
-    sig.NewEffect(func() {
-        fmt.Println(count.Read()*2)
-        sig.OnCleanup(func() {
-            fmt.Println("disposed")
-        })
-    })
-
-    count.Write(10)
-    fmt.Println(count.Read())
-
-    return nil
-})
-
-owner.Dispose()
-
-// Output:
-// doubling
-// 1
-// 2
-// disposed
-// 20
-// 10
-// disposed
-```
-
-</details>
-
-<details>
-<summary>⬜ async computed</summary>
-
-```go
-userID := sig.NewSignal(0)
-user := sig.NewAsyncComputed(func() (User, error) { // func is called in a goroutine
-    return getUser(userID.Read())
-})
-
-sig.NewEffect(func() {
-    if sig.IsPending(user) { // uses the panic logic to know if the computed node has resolved yet or not
-        fmt.Println("loading...")
-        return nil
-    }
-
-    // if we're in a reactive scope and user has not resolved yet, this will panic and be recovered to tell the node one of its dependencies is not ready.
-    // else it returns an error to avoid panics in a scope not owned by the reactive system.
-    u, err := user.Read()
-    if err {
-        fmt.Println("error:", err)
-        return nil
-    }
-
-    fmt.Println("user:", u.Name)
-    return nil
-})
-
-// Output:
-// loading...
-// user: Bob
-```
-
-</details>
-
-<details>
-<summary>☑️ context</summary>
-
-```go
-ctx := sig.NewContext("light") // default value
-
-owner := sig.NewOwner()
-owner.Run(func() error {
-    ctx.Set("dark")
-
-    sig.NewOwner().Run(func() error {
-        theme := ctx.Get()
-        fmt.Println(theme)
-
-        return nil
-    })
-
-    return nil
-})
-
-theme := ctx.Get() // returns default value
-fmt.Println(theme)
-
-// Output:
-// dark
-// light
-```
-
-</details>
-
-<details>
-<summary>☑️ untrack</summary>
-
-```go
-count := sig.NewSignal(1)
-other := sig.NewSignal(10)
-
-sig.NewEffect(func() {
-    fmt.Println(count.Read(), sig.Untrack(other.Read))
-})
-
-count.Write(2)
-other.Write(20)
-
-// Output:
-// 1, 10
-// 2, 10 -- stops here and no effect is triggered for the setOther(20)
-```
-
-</details>
-
-## FAQ
-
-#### Differences with SolidJS's reactive model
-
-TODO: instant flush and batching, multi-threading for async computed, no need for async effects because you can just `go fn()` wherever to go async
-
-## Credits
-
-- Ryan Carniato, Milo Mighdoll, and everyone else pushing the limits of what's possible with reactive systems <3
+When built with `-race` or `-tags=sigdebug`, calling `signals.BindGoroutine()` on your main loop goroutine enables strict ownership verification: any accidental direct signal read/write from a `Resource` loader or background goroutine immediately panics with `*signals.CrossGoroutineError`. In standard production builds, all guard hooks compile down to empty inlined no-ops (`0 ns`, `0 B`).

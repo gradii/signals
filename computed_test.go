@@ -384,4 +384,39 @@ func TestComputed(t *testing.T) {
 		source.Set(2)
 		assert.Equal(t, 2, Flip.Get())
 	})
+
+	t.Run("should bump version on consecutive panics so recovering downstream Computed and Effect observe new error", func(t *testing.T) {
+		code := NewSignal(1)
+		failing := NewComputed(func() int {
+			panic(fmt.Sprintf("err-%d", code.Get()))
+		})
+
+		recoverComp := NewComputed(func() (msg string) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					msg = fmt.Sprint(rec)
+				}
+			}()
+			_ = failing.Get()
+			return "ok"
+		})
+
+		var effectSeen []string
+		ref := Effect(func(_ CleanupRegisterFn) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					effectSeen = append(effectSeen, fmt.Sprint(rec))
+				}
+			}()
+			_ = failing.Get()
+		})
+		defer ref.Destroy()
+
+		assert.Equal(t, "err-1", recoverComp.Get())
+		assert.Equal(t, []string{"err-1"}, effectSeen)
+
+		code.Set(2)
+		assert.Equal(t, "err-2", recoverComp.Get())
+		assert.Equal(t, []string{"err-1", "err-2"}, effectSeen)
+	})
 }

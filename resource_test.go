@@ -277,10 +277,16 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, ResourceError, res.Status())
 		assert.Contains(t, res.Error().Error(), "worker exploded")
 
+		// Reloading from a loader error (where params ARE valid) returns true and retries loader!
+		assert.True(t, res.Reload())
+		flushUntil(func() bool { return !res.IsLoading() })
+		assert.Equal(t, ResourceError, res.Status())
+
 		mode.Set("param-panic")
 		Flush()
 		assert.Equal(t, ResourceError, res.Status())
 		assert.Contains(t, res.Error().Error(), "bad param")
+		assert.False(t, res.Reload(), "Reload must return false when params() itself panicked and produced no params")
 
 		mode.Set("healthy")
 		flushUntil(func() bool { return !res.IsLoading() })
@@ -373,6 +379,12 @@ func TestResource(t *testing.T) {
 
 		res.Update(func(prev int) int { return prev + 5 })
 		assert.Equal(t, 560, res.AsReadonly().Value())
+
+		equalSetAllocs := testing.AllocsPerRun(200, func() {
+			res.Set(560)
+			_ = res.AsReadonly()
+		})
+		assert.Equal(t, 0.0, equalSetAllocs, "equal Resource.Set and Resource.AsReadonly must be 0 allocs/op")
 
 		id.Set(2)
 		Flush()

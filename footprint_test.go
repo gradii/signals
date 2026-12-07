@@ -52,5 +52,24 @@ func TestMemoryFootprintAndZeroAlloc(t *testing.T) {
 		})
 		assert.Equal(t, 0.0, steadyAllocs, "steady-state Set + Computed.Get must be 0 allocs/op")
 		assert.Equal(t, step*2, c.Get())
+
+		ls := NewLinkedSignalWithPrev(
+			s.Get,
+			func(src int, prev *LinkedPrevious[int, int]) int {
+				if prev == nil {
+					return src
+				}
+				return src + prev.Value
+			},
+		)
+		_ = ls.Get()
+
+		linkedAndReadonlyAllocs := testing.AllocsPerRun(500, func() {
+			step++
+			s.Set(step)
+			_ = ls.AsReadonly().Get()
+			_ = s.AsReadonly().Get()
+		})
+		assert.Equal(t, 0.0, linkedAndReadonlyAllocs, "steady-state LinkedSignalWithPrev + AsReadonly must be 0 allocs/op")
 	})
 }

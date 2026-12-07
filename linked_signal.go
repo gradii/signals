@@ -3,6 +3,8 @@ package signals
 import "fmt"
 
 // LinkedPrevious holds the previous source and derived value passed to NewLinkedSignalWithPrev.
+// The *LinkedPrevious pointer passed to computation is borrowed for the duration of that call;
+// dereference and copy (*prev) if retaining it across calls.
 type LinkedPrevious[S, D any] struct {
 	Source S
 	Value  D
@@ -39,7 +41,8 @@ func NewLinkedSignal[T any](computation func() T, options ...LinkedSignalOptions
 
 	node := newLinkedSignalNode[T, T](
 		computation,
-		func(src T, _ T, _ T, _ bool) T { return src },
+		nil,
+		nil,
 		opts.Equal,
 		opts.DebugName,
 		opts.Set,
@@ -61,14 +64,9 @@ func NewLinkedSignalWithPrev[S, D any](
 	checkGoroutine("NewLinkedSignalWithPrev", opts.DebugName)
 
 	node := newLinkedSignalNode[S, D](
+		nil,
 		source,
-		func(src S, prevSrc S, prevVal D, hasPrev bool) D {
-			if !hasPrev {
-				return computation(src, nil)
-			}
-			p := LinkedPrevious[S, D]{Source: prevSrc, Value: prevVal}
-			return computation(src, &p)
-		},
+		computation,
 		opts.Equal,
 		opts.DebugName,
 		opts.Set,
@@ -91,9 +89,10 @@ func (l *LinkedSignal[T]) Update(updater func(current T) T) {
 	l.h.Update(updater)
 }
 
-// AsReadonly returns a read-only projection of this LinkedSignal.
-func (l *LinkedSignal[T]) AsReadonly() *ReadonlySignal[T] {
-	return &ReadonlySignal[T]{reader: l.h}
+// AsReadonly returns a zero-allocation read-only projection of this LinkedSignal.
+func (l *LinkedSignal[T]) AsReadonly() ReadonlySignal[T] {
+	checkGoroutine("LinkedSignal.AsReadonly", "")
+	return ReadonlySignal[T]{reader: l.h}
 }
 
 // String formats the current linked signal value and optional DebugName.
@@ -101,24 +100,25 @@ func (l *LinkedSignal[T]) String() string {
 	return l.h.String()
 }
 
-type linkedComputeFn[S, D any] func(src S, prevSrc S, prevVal D, hasPrev bool) D
-
 type linkedSignalNode[S, D any] struct {
 	consumerNode
 
 	err         any
 	sourceValue S
 	value       D
+	prevSlot    LinkedPrevious[S, D]
 
-	source    func() S
-	compute   linkedComputeFn[S, D]
-	equal     EqualFn[D]
-	customSet func(val D, rawSet func(D))
+	shorthand   func() D
+	source      func() S
+	computePrev func(src S, prev *LinkedPrevious[S, D]) D
+	equal       EqualFn[D]
+	customSet   func(val D, rawSet func(D))
 }
 
 func newLinkedSignalNode[S, D any](
+	shorthand func() D,
 	source func() S,
-	compute linkedComputeFn[S, D],
+	computePrev func(src S, prev *LinkedPrevious[S, D]) D,
 	equal EqualFn[D],
 	debugName string,
 	customSet func(val D, rawSet func(D)),
@@ -128,10 +128,11 @@ func newLinkedSignalNode[S, D any](
 		flags |= flagComparable
 	}
 	l := &linkedSignalNode[S, D]{
-		source:    source,
-		compute:   compute,
-		equal:     equal,
-		customSet: customSet,
+		shorthand:   shorthand,
+		source:      source,
+		computePrev: computePrev,
+		equal:       equal,
+		customSet:   customSet,
 	}
 	l.state = stateUnset
 	l.initConsumer(debugName, flags, l)
@@ -170,9 +171,11 @@ func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
 
 	assertWritesAllowed()
 
-	prev := setActiveConsumer(nil)
-	producerUpdateValueVersion(&l.consumerNode)
-	setActiveConsumer(prev)
+	func() {
+		prev := setActiveConsumer(nil)
+		defer setActiveConsumer(prev)
+		producerUpdateValueVersion(&l.consumerNode)
+	}()
 
 	if l.state == stateValue && evalNodeEqual(&l.producerNode, l.equal, l.value, newValue) {
 		l.markClean()
@@ -196,18 +199,22 @@ func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
 
 	assertWritesAllowed()
 
-	prev := setActiveConsumer(nil)
-	producerUpdateValueVersion(&l.consumerNode)
-	setActiveConsumer(prev)
+	func() {
+		prev := setActiveConsumer(nil)
+		defer setActiveConsumer(prev)
+		producerUpdateValueVersion(&l.consumerNode)
+	}()
 
 	if l.state == stateErrored {
 		panic(l.err)
 	}
 
 	curr := l.value
-	prev2 := setActiveConsumer(nil)
-	next := updater(curr)
-	setActiveConsumer(prev2)
+	next := func() D {
+		prev2 := setActiveConsumer(nil)
+		defer setActiveConsumer(prev2)
+		return updater(curr)
+	}()
 
 	if l.customSet != nil {
 		l.customSet(next, l.rawSet)
@@ -249,6 +256,10 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	var caughtErr any
 
 	func() {
+		inComputedDepth++
+		defer func() {
+			inComputedDepth--
+		}()
 		defer consumerAfterComputation(&l.consumerNode, prevConsumer)
 		defer func() {
 			if rec := recover(); rec != nil {
@@ -260,22 +271,34 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 			}
 		}()
 
-		newSrc = l.source()
-		newVal = l.compute(newSrc, oldSrc, oldVal, oldValid)
+		if l.shorthand != nil {
+			newVal = l.shorthand()
+		} else {
+			newSrc = l.source()
+			if !oldValid {
+				newVal = l.computePrev(newSrc, nil)
+			} else {
+				l.prevSlot = LinkedPrevious[S, D]{Source: oldSrc, Value: oldVal}
+				defer func() {
+					l.prevSlot = LinkedPrevious[S, D]{}
+				}()
+				newVal = l.computePrev(newSrc, &l.prevSlot)
+			}
+		}
 		if oldValid {
 			wasEqual = evalNodeEqual(&l.producerNode, l.equal, oldVal, newVal)
 		}
 	}()
 
 	if panicked {
+		var zeroS S
 		var zeroD D
+		l.sourceValue = zeroS
 		l.value = zeroD
 		l.err = caughtErr
 		l.state = stateErrored
 		l.removeFlag(flagUnset)
-		if oldValid {
-			l.version++
-		}
+		l.version++
 		return
 	}
 

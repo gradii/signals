@@ -36,9 +36,8 @@ func TestUntrack(t *testing.T) {
 
 		ref := Effect(func(_ CleanupRegisterFn) {
 			v := src.Get()
-			Untrack(func() int {
+			UntrackDo(func() {
 				sink.Set(v * 10)
-				return 0
 			})
 		})
 		defer ref.Destroy()
@@ -47,13 +46,29 @@ func TestUntrack(t *testing.T) {
 		src.Set(3)
 		assert.Equal(t, 30, sink.Get())
 
-		// Inside Computed, activeConsumer was saved/cleared by Untrack; creating a Computed inside Untrack works,
-		// while direct writes inside Computed outside Untrack panic.
-		bad := NewComputed(func() int {
+		// Direct signal writes AND Untrack/UntrackDo-wrapped signal writes inside Computed or LinkedSignal must panic!
+		badDirect := NewComputed(func() int {
 			sink.Set(99)
 			return 1
 		})
-		assert.Panics(t, func() { _ = bad.Get() })
+		assert.Panics(t, func() { _ = badDirect.Get() })
+
+		badUntracked := NewComputed(func() int {
+			return Untrack(func() int {
+				sink.Set(99)
+				return 1
+			})
+		})
+		assert.Panics(t, func() { _ = badUntracked.Get() })
+
+		badLinkedUntracked := NewLinkedSignal(func() int {
+			UntrackDo(func() {
+				sink.Set(99)
+			})
+			return 1
+		})
+		assert.Panics(t, func() { _ = badLinkedUntracked.Get() })
+		assert.Equal(t, 30, sink.Get())
 	})
 
 	t.Run("should not lose dependencies of a dirty Computed pulled inside Untrack", func(t *testing.T) {

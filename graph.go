@@ -1,9 +1,6 @@
 package signals
 
-import (
-	"iter"
-	"unsafe"
-)
+import "unsafe"
 
 type nodeFlags uint16
 
@@ -36,6 +33,7 @@ const inlineLinkPoolSize = 2
 var (
 	activeConsumer      *consumerNode
 	inNotificationPhase bool
+	inComputedDepth     int
 	graphEpoch          uint64 = 1
 )
 
@@ -46,7 +44,7 @@ func setActiveConsumer(next *consumerNode) *consumerNode {
 }
 
 func producerUpdatesAllowed() bool {
-	return activeConsumer == nil || activeConsumer.hasFlag(flagAllowWrites)
+	return inComputedDepth == 0 && (activeConsumer == nil || activeConsumer.hasFlag(flagAllowWrites))
 }
 
 func assertWritesAllowed() {
@@ -137,20 +135,6 @@ func (p *producerNode) asConsumer() *consumerNode {
 	return (*consumerNode)(unsafe.Pointer(p))
 }
 
-func (p *producerNode) liveSubs() iter.Seq[*consumerNode] {
-	return func(yield func(*consumerNode) bool) {
-		var snapshot []*consumerNode
-		for link := p.consumersHead; link != nil; link = link.nextSub {
-			snapshot = append(snapshot, link.sub)
-		}
-		for _, sub := range snapshot {
-			if !yield(sub) {
-				return
-			}
-		}
-	}
-}
-
 func (c *consumerNode) initConsumer(debugName string, flags nodeFlags, hooks consumerHooks) {
 	c.initProducer(debugName, flags|flagIsConsumer)
 	c.hooks = hooks
@@ -193,20 +177,6 @@ func (c *consumerNode) recycleLink(link *dependencyLink) {
 	link.nextSub = nil
 	link.nextDep = c.freeLinks
 	c.freeLinks = link
-}
-
-func (c *consumerNode) deps() iter.Seq[*producerNode] {
-	return func(yield func(*producerNode) bool) {
-		var snapshot []*producerNode
-		for link := c.producersHead; link != nil; link = link.nextDep {
-			snapshot = append(snapshot, link.dep)
-		}
-		for _, dep := range snapshot {
-			if !yield(dep) {
-				return
-			}
-		}
-	}
 }
 
 func consumerBeforeComputation(c *consumerNode) *consumerNode {

@@ -94,13 +94,13 @@ func TestGlitchFree(t *testing.T) {
 		assert.Equal(t, 7, comp.Get())
 
 		depCount := 0
-		for range comp.deps() {
+		for link := comp.producersHead; link != nil; link = link.nextDep {
 			depCount++
 		}
 		assert.Equal(t, 2, depCount)
 
 		aSubs := 0
-		for range a.liveSubs() {
+		for link := a.consumersHead; link != nil; link = link.nextSub {
 			aSubs++
 		}
 		assert.Equal(t, 1, aSubs)

@@ -294,4 +294,139 @@ func TestWatchAndEffects(t *testing.T) {
 		Flush()
 		assert.Equal(t, []int{11, 25}, observed)
 	})
+
+	t.Run("Flush preserves remaining queued Effects when an earlier Effect panics", func(t *testing.T) {
+		prev := SetScheduler(func(func()) {})
+		defer SetScheduler(prev)
+
+		src := NewSignal(0)
+		var ran1, ran2, ran3 []int
+
+		ref1 := Effect(func(_ CleanupRegisterFn) {
+			v := src.Get()
+			if v == 1 {
+				panic("effect1 boom")
+			}
+			ran1 = append(ran1, v)
+		})
+		defer ref1.Destroy()
+
+		ref2 := Effect(func(_ CleanupRegisterFn) {
+			ran2 = append(ran2, src.Get())
+		})
+		defer ref2.Destroy()
+
+		ref3 := Effect(func(_ CleanupRegisterFn) {
+			ran3 = append(ran3, src.Get())
+		})
+		defer ref3.Destroy()
+
+		assert.Equal(t, []int{0}, ran1)
+		assert.Equal(t, []int{0}, ran2)
+		assert.Equal(t, []int{0}, ran3)
+
+		src.Set(1)
+		assert.PanicsWithValue(t, "effect1 boom", func() {
+			Flush()
+		})
+
+		// Remaining Effects 2 and 3 must NOT be zombied: next Flush executes them cleanly!
+		Flush()
+		assert.Equal(t, []int{0}, ran1)
+		assert.Equal(t, []int{0, 1}, ran2)
+		assert.Equal(t, []int{0, 1}, ran3)
+
+		// And Effect 1 itself must also remain healthy for future updates!
+		src.Set(2)
+		Flush()
+		assert.Equal(t, []int{0, 2}, ran1)
+		assert.Equal(t, []int{0, 1, 2}, ran2)
+		assert.Equal(t, []int{0, 1, 2}, ran3)
+	})
+
+	t.Run("drainInbox preserves remaining ScheduleAsync deliveries when an earlier callback panics", func(t *testing.T) {
+		prev := SetScheduler(func(func()) {})
+		defer SetScheduler(prev)
+
+		var delivered []int
+		ScheduleAsync(func() {
+			delivered = append(delivered, 1)
+			panic("async1 boom")
+		})
+		ScheduleAsync(func() {
+			delivered = append(delivered, 2)
+		})
+		ScheduleAsync(func() {
+			delivered = append(delivered, 3)
+		})
+
+		assert.PanicsWithValue(t, "async1 boom", func() {
+			Flush()
+		})
+		assert.Equal(t, []int{1}, delivered)
+
+		Flush()
+		assert.Equal(t, []int{1, 2, 3}, delivered)
+	})
+
+	t.Run("DestroyRef.Destroy executes all remaining teardowns even if one panics and re-panics first error", func(t *testing.T) {
+		d := NewDestroyRef()
+		var order []int
+
+		d.OnDestroy(func() { order = append(order, 1) })
+		d.OnDestroy(func() {
+			order = append(order, 2)
+			panic("teardown2 boom")
+		})
+		d.OnDestroy(func() {
+			order = append(order, 3)
+			panic("teardown3 boom")
+		})
+
+		// LIFO order: 3 runs first (first panic), 2 runs second (also panics), 1 runs last!
+		assert.PanicsWithValue(t, "teardown3 boom", func() {
+			d.Destroy()
+		})
+		assert.Equal(t, []int{3, 2, 1}, order)
+	})
+
+	t.Run("Effect initial constructor panic detaches watcher cleanly and recovered Update panic preserves tracking", func(t *testing.T) {
+		s := NewSignal(0)
+		initRuns := 0
+		assert.PanicsWithValue(t, "ctor boom", func() {
+			_ = Effect(func(_ CleanupRegisterFn) {
+				initRuns++
+				_ = s.Get()
+				panic("ctor boom")
+			})
+		})
+		assert.Equal(t, 1, initRuns)
+
+		// Unreturned Effect must have detached from s so future writes do not re-fire it!
+		s.Set(1)
+		assert.Equal(t, 1, initRuns)
+
+		// Inside a live Effect, recovering a panic from Signal.Update or LinkedSignal.Update must restore activeConsumer.
+		trackedAfterRecover := NewSignal(10)
+		mut := NewSignal(0)
+		linked := NewLinkedSignal(func() int { return 1 })
+		var seen []int
+
+		ref := Effect(func(_ CleanupRegisterFn) {
+			func() {
+				defer func() { _ = recover() }()
+				mut.Update(func(int) int { panic("update boom") })
+			}()
+			func() {
+				defer func() { _ = recover() }()
+				linked.Update(func(int) int { panic("linked update boom") })
+			}()
+			seen = append(seen, trackedAfterRecover.Get())
+		})
+		defer ref.Destroy()
+		assert.Equal(t, []int{10}, seen)
+
+		trackedAfterRecover.Set(20)
+		assert.Equal(t, []int{10, 20}, seen)
+	})
 }
