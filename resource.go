@@ -379,18 +379,53 @@ func newResourceImpl[R, T any](
 		return res
 	}
 
+	returned := false
+	defer func() {
+		if !returned {
+			res.destroyed = true
+			res.abortInProgress()
+			res.loader = nil
+			res.paramsFn = nil
+			if res.effectRef != nil {
+				res.effectRef.Destroy()
+				res.effectRef = nil
+			}
+			if res.paramsComp != nil {
+				consumerDestroy(&res.paramsComp.consumerNode)
+				res.paramsComp.value = paramPair[R]{}
+				res.paramsComp.err = nil
+				res.paramsComp.computation = nil
+				res.paramsComp = nil
+			}
+		}
+	}()
+
 	res.effectRef = rt.Effect(res.runLoadEffect)
 
 	if opts.DestroyRef != nil {
 		opts.DestroyRef.OnDestroy(res.Destroy)
 	}
 
+	returned = true
 	return res
 }
 
 func (r *resourceImpl[R, T]) AsReadonly() ReadonlyResource[T] {
 	r.rt.checkGoroutine("Resource.AsReadonly", r.debugName)
 	return ReadonlyResource[T]{h: r}
+}
+
+func (r *resourceImpl[R, T]) scrubStaleProjections(st resourceState[R, T]) {
+	rt := r.rt
+	if r.valueComp != nil && (!st.hasVal || (st.status != ResourceError && r.valueComp.state == stateErrored)) {
+		func() {
+			defer func() { _ = recover() }()
+			_ = rt.Untrack(r.valueComp.Get)
+		}()
+	}
+	if st.status != ResourceError && r.errComp != nil {
+		_ = rt.Untrack(r.errComp.Get)
+	}
 }
 
 func (r *resourceImpl[R, T]) abortInProgress() {
@@ -408,6 +443,7 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 	st := rt.Untrack(r.state.Get)
 
 	r.abortInProgress()
+	r.scrubStaleProjections(st)
 
 	if r.destroyed || !st.req.hasParams || st.req.paramErr != nil {
 		return
@@ -465,24 +501,32 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 			}
 			r.abortInProgress()
 			if err != nil {
-				r.state.Set(resourceState[R, T]{
-					req:            reqSnap,
-					reqID:          reqID,
-					status:         ResourceError,
-					previousStatus: ResourceError,
-					value:          r.defaultValue,
-					hasVal:         false,
-					err:            err,
+				rt.Batch(func() {
+					errState := resourceState[R, T]{
+						req:            reqSnap,
+						reqID:          reqID,
+						status:         ResourceError,
+						previousStatus: ResourceError,
+						value:          r.defaultValue,
+						hasVal:         false,
+						err:            err,
+					}
+					r.state.Set(errState)
+					r.scrubStaleProjections(errState)
 				})
 				return
 			}
-			r.state.Set(resourceState[R, T]{
-				req:            reqSnap,
-				reqID:          reqID,
-				status:         ResourceResolved,
-				previousStatus: ResourceResolved,
-				value:          val,
-				hasVal:         true,
+			rt.Batch(func() {
+				okState := resourceState[R, T]{
+					req:            reqSnap,
+					reqID:          reqID,
+					status:         ResourceResolved,
+					previousStatus: ResourceResolved,
+					value:          val,
+					hasVal:         true,
+				}
+				r.state.Set(okState)
+				r.scrubStaleProjections(okState)
 			})
 		})
 	}()
@@ -601,13 +645,17 @@ func (r *resourceImpl[R, T]) Set(value T) {
 
 	r.abortInProgress()
 	r.nextReqSeq++
-	r.state.Set(resourceState[R, T]{
-		req:            st.req,
-		reqID:          r.nextReqSeq,
-		status:         ResourceLocal,
-		previousStatus: ResourceLocal,
-		value:          value,
-		hasVal:         true,
+	rt.Batch(func() {
+		localState := resourceState[R, T]{
+			req:            st.req,
+			reqID:          r.nextReqSeq,
+			status:         ResourceLocal,
+			previousStatus: ResourceLocal,
+			value:          value,
+			hasVal:         true,
+		}
+		r.state.Set(localState)
+		r.scrubStaleProjections(localState)
 	})
 }
 
@@ -691,17 +739,11 @@ func (r *resourceImpl[R, T]) Destroy() {
 		r.paramsComp = nil
 	}
 
-	// Reset extReq to an empty opt-out request and pull state + lazy projections so no resolved T,
-	// request R, or error remains pinned on internal nodes if the caller retains *Resource[T].
-	r.extReq.Set(wrappedReq[R]{})
-	_ = rt.Untrack(r.state.Get)
-	if r.valueComp != nil {
-		func() {
-			defer func() { _ = recover() }()
-			_ = rt.Untrack(r.valueComp.Get)
-		}()
-	}
-	if r.errComp != nil {
-		_ = rt.Untrack(r.errComp.Get)
-	}
+	// Reset extReq to an empty opt-out request and pull state + lazy projections inside a Batch so all
+	// internal caches are cleared before any synchronous downstream Effect flush runs.
+	rt.Batch(func() {
+		r.extReq.Set(wrappedReq[R]{})
+		idleState := rt.Untrack(r.state.Get)
+		r.scrubStaleProjections(idleState)
+	})
 }

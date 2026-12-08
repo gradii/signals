@@ -22,7 +22,8 @@ func (rt *Runtime) NewDestroyRef() *DestroyRef {
 // OnDestroy registers fn to run when Destroy() is called (or runs fn immediately if already destroyed).
 func (d *DestroyRef) OnDestroy(fn func()) {
 	rt := d.rt
-	rt.checkGoroutine("DestroyRef.OnDestroy", "")
+	rt.enterGoroutine("DestroyRef.OnDestroy", "")
+	defer rt.leaveGoroutine()
 	if rt.inComputedDepth > 0 {
 		panic("signals: cannot call DestroyRef.OnDestroy within a computed derivation")
 	}
@@ -66,17 +67,27 @@ func (d *DestroyRef) Destroy() {
 
 	var firstPanic any
 	panicked := false
-	for i := len(fns) - 1; i >= 0; i-- {
-		func(fn func()) {
-			defer func() {
-				if rec := recover(); rec != nil && !panicked {
-					panicked = true
-					firstPanic = rec
-				}
-			}()
-			fn()
-		}(fns[i])
-	}
+	func() {
+		defer func() {
+			if rec := recover(); rec != nil && !panicked {
+				panicked = true
+				firstPanic = rec
+			}
+		}()
+		rt.Batch(func() {
+			for i := len(fns) - 1; i >= 0; i-- {
+				func(fn func()) {
+					defer func() {
+						if rec := recover(); rec != nil && !panicked {
+							panicked = true
+							firstPanic = rec
+						}
+					}()
+					fn()
+				}(fns[i])
+			}
+		})
+	}()
 	if panicked {
 		panic(firstPanic)
 	}
@@ -182,6 +193,9 @@ func (w *Watch) Notify() {
 	if rt.inComputedDepth > 0 {
 		panic("signals: cannot call Watch.Notify within a computed derivation")
 	}
+	if rt.inNotificationPhase {
+		panic("signals: cannot call Watch.Notify during notification phase")
+	}
 	if w.hasFlag(flagDisposed) {
 		return
 	}
@@ -214,9 +228,16 @@ func (w *Watch) Run() {
 
 	if w.cleanupFn != nil {
 		w.addFlag(flagRecomputing)
+		cleanupDone := false
 		func() {
-			defer w.removeFlag(flagRecomputing)
+			defer func() {
+				w.removeFlag(flagRecomputing)
+				if !cleanupDone {
+					clearUpstreamDirtyFirewall(&w.consumerNode)
+				}
+			}()
 			w.runCleanupUntracked()
+			cleanupDone = true
 		}()
 		if w.hasFlag(flagDisposed) || w.fn == nil {
 			return
@@ -245,6 +266,9 @@ func (w *Watch) Cleanup() {
 	defer rt.leaveGoroutine()
 	if rt.inComputedDepth > 0 {
 		panic("signals: cannot call Watch.Cleanup within a computed derivation")
+	}
+	if rt.inNotificationPhase {
+		panic("signals: cannot call Watch.Cleanup during notification phase")
 	}
 	w.runCleanupUntracked()
 }
@@ -331,22 +355,30 @@ func (rt *Runtime) Effect(fn func(), options ...EffectOptions) *EffectRef {
 	}
 
 	// Wrap initial synchronous run in Batch so any self-writes settle cleanly after dependency tracking finishes.
-	// Destroy ref.w inside Batch's unwind (before Batch's defer flushes) if the initial run panics so the failed
-	// Effect is neither re-executed during Batch unwind nor leaked on upstream signals.
+	// Destroy ref.w inside Batch's unwind if fn itself panics (so the failed Effect is not re-run during Batch unwind),
+	// and also guard the full constructor return in case Batch's exit-flush panics on another Effect or inbox item.
+	returned := false
+	defer func() {
+		if !returned {
+			ref.w.Destroy()
+		}
+	}()
+
 	rt.Batch(func() {
-		completed := false
+		runCompleted := false
 		defer func() {
-			if !completed {
+			if !runCompleted {
 				ref.w.Destroy()
 			}
 		}()
 		ref.w.Run()
-		completed = true
+		runCompleted = true
 	})
 
 	if opts.DestroyRef != nil {
 		opts.DestroyRef.OnDestroy(ref.Destroy)
 	}
+	returned = true
 	return ref
 }
 
@@ -436,7 +468,8 @@ func (rt *Runtime) flushIfUnscheduled() {
 // and must not invoke flush() synchronously on a non-owning goroutine.
 func (rt *Runtime) SetScheduler(onSchedule func(flush func())) (prev func(flush func())) {
 	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.SetScheduler", "")
+	rt.enterGoroutine("Runtime.SetScheduler", "")
+	defer rt.leaveGoroutine()
 	if rt.inComputedDepth > 0 {
 		panic("signals: cannot call SetScheduler within a computed derivation")
 	}
@@ -507,9 +540,9 @@ func (rt *Runtime) ScheduleAsync(fn func()) {
 	}
 }
 
-func (rt *Runtime) drainInbox() {
+func (rt *Runtime) drainInbox() bool {
 	if !rt.hasInbox.Load() {
-		return
+		return false
 	}
 
 	rt.inboxMu.Lock()
@@ -517,7 +550,7 @@ func (rt *Runtime) drainInbox() {
 	if len(batch) == 0 {
 		rt.hasInbox.Store(false)
 		rt.inboxMu.Unlock()
-		return
+		return false
 	}
 	rt.inboxActive = rt.inboxSpare[:0]
 	rt.inboxSpare = nil
@@ -555,6 +588,7 @@ func (rt *Runtime) drainInbox() {
 		consumed = i + 1
 		fn()
 	}
+	return true
 }
 
 // Flush drains all pending ScheduleAsync / Resource deliveries and executes all dirty Effects
@@ -593,8 +627,9 @@ func (rt *Runtime) Flush() {
 
 	iterations := 0
 	for {
+		drained := false
 		if rt.hasInbox.Load() {
-			rt.drainInbox()
+			drained = rt.drainInbox()
 		}
 
 		if !rt.hasPendingWork() {
@@ -608,6 +643,13 @@ func (rt *Runtime) Flush() {
 		rt.scheduled = false
 		batch := rt.effectActive
 		if len(batch) == 0 {
+			if drained {
+				iterations++
+				if iterations > maxFlushIterations {
+					loopExceeded = true
+					panic(errors.New("signals: possible infinite effect update loop detected"))
+				}
+			}
 			continue
 		}
 

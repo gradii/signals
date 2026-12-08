@@ -264,6 +264,46 @@ func TestSignals(t *testing.T) {
 		ref.Destroy()
 		assert.Equal(t, 2, cleanups)
 	})
+
+	t.Run("zero-value Stringer safety and String() reactive isolation", func(t *testing.T) {
+		var zeroRO ReadonlySignal[int]
+		var zeroLS LinkedSignal[int]
+		var zeroSig Signal[int]
+		var zeroComp Computed[int]
+		var nilSig *Signal[int]
+		var nilComp *Computed[int]
+		var nilLS *LinkedSignal[int]
+
+		assert.Equal(t, "[ReadonlySignal: <nil>]", fmt.Sprint(zeroRO))
+		assert.Equal(t, "[LinkedSignal: <nil>]", fmt.Sprint(&zeroLS))
+		assert.Equal(t, "[Signal: <nil>]", fmt.Sprint(&zeroSig))
+		assert.Equal(t, "[Computed: <nil>]", fmt.Sprint(&zeroComp))
+		assert.Equal(t, "[Signal: <nil>]", fmt.Sprint(nilSig))
+		assert.Equal(t, "[Computed: <nil>]", fmt.Sprint(nilComp))
+		assert.Equal(t, "[LinkedSignal: <nil>]", fmt.Sprint(nilLS))
+
+		rt := NewRuntime()
+		inner := rt.NewSignal(7)
+		outerSig := rt.NewSignal(inner.AsReadonly())
+		outerComp := rt.NewComputed(func() ReadonlySignal[int] { return inner.AsReadonly() })
+		outerLS := rt.NewLinkedSignal(func() ReadonlySignal[int] { return inner.AsReadonly() })
+
+		trigger := rt.NewSignal(0)
+		runs := 0
+		ref := rt.Effect(func() {
+			_ = trigger.Get()
+			runs++
+			_ = outerSig.String()
+			_ = outerComp.String()
+			_ = outerLS.String()
+		})
+		defer ref.Destroy()
+		assert.Equal(t, 1, runs)
+
+		// Mutating inner (read only inside nested String() formatting) must NOT re-trigger caller Effect!
+		inner.Set(99)
+		assert.Equal(t, 1, runs)
+	})
 }
 
 func BenchmarkZeroAllocVec3Pipeline(b *testing.B) {

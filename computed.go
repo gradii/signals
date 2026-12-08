@@ -56,11 +56,16 @@ func (c *Computed[T]) Get() T {
 
 // String formats the current computed value and optional DebugName without tracking a dependency.
 func (c *Computed[T]) String() string {
+	if c == nil || c.rt == nil {
+		return "[Computed: <nil>]"
+	}
 	rt := c.rt
 	rt.enterGoroutine("Computed.String", c.debugName)
 	defer rt.leaveGoroutine()
+	prevConsumer, prevWatch := rt.pauseReactiveContext()
+	defer rt.resumeReactiveContext(prevConsumer, prevWatch)
 
-	val := rt.Untrack(c.Get)
+	val := c.Get()
 	if c.debugName != "" {
 		return fmt.Sprintf("[Computed (%s): %v]", c.debugName, val)
 	}
@@ -77,6 +82,7 @@ func (c *Computed[T]) recomputeValue() {
 	rt := c.rt
 	oldVal := c.value
 	oldState := c.state
+	wasCycleErrored := c.hasFlag(flagCycleErrored)
 	c.state = stateComputing
 	c.addFlag(flagUnset)
 
@@ -117,12 +123,16 @@ func (c *Computed[T]) recomputeValue() {
 		c.err = caughtErr
 		c.state = stateErrored
 		c.removeFlag(flagUnset)
+		isCycle := false
 		if msg, ok := caughtErr.(string); ok && msg == cyclePanicMsg {
+			isCycle = true
 			c.addFlag(flagCycleErrored)
 		} else {
 			c.removeFlag(flagCycleErrored)
 		}
-		c.version++
+		if !(wasCycleErrored && isCycle) {
+			c.version++
+		}
 		return
 	}
 

@@ -18,9 +18,10 @@ const (
 	flagIsConsumer   nodeFlags = 1 << 9
 	flagPolling      nodeFlags = 1 << 10
 	flagCycleErrored nodeFlags = 1 << 11
-	flagMustPoll      nodeFlags = 1 << 12
-	flagManualNotify  nodeFlags = 1 << 13
-	flagDefaultEffect nodeFlags = 1 << 14
+	flagMustPoll       nodeFlags = 1 << 12
+	flagManualNotify   nodeFlags = 1 << 13
+	flagDefaultEffect  nodeFlags = 1 << 14
+	flagPrefixDiverged nodeFlags = 1 << 15
 )
 
 type valueState uint8
@@ -208,6 +209,7 @@ func (c *consumerNode) recycleLink(link *dependencyLink) {
 func (rt *Runtime) consumerBeforeComputation(c *consumerNode) *consumerNode {
 	if c != nil {
 		c.producersTail = nil
+		c.removeFlag(flagPrefixDiverged)
 		c.addFlag(flagRecomputing)
 	}
 	return rt.setActiveConsumer(c)
@@ -218,7 +220,7 @@ func (rt *Runtime) consumerAfterComputation(c *consumerNode, prev *consumerNode)
 	if c == nil {
 		return
 	}
-	c.removeFlag(flagRecomputing)
+	c.removeFlag(flagRecomputing | flagPrefixDiverged)
 
 	tail := c.producersTail
 	var toRemove *dependencyLink
@@ -247,6 +249,18 @@ func (rt *Runtime) consumerAfterComputation(c *consumerNode, prev *consumerNode)
 		c.recycleLink(cur)
 		cur = next
 	}
+}
+
+func consumerHasPrefixDep(consumer *consumerNode, prevLink *dependencyLink, p *producerNode) bool {
+	for cur := consumer.producersHead; cur != nil; cur = cur.nextDep {
+		if cur.dep == p {
+			return true
+		}
+		if cur == prevLink {
+			break
+		}
+	}
+	return false
 }
 
 func producerAccessed(p *producerNode) {
@@ -279,23 +293,27 @@ func producerAccessed(p *producerNode) {
 			nextLink = consumer.producersHead
 		}
 		if nextLink != nil && nextLink.dep == p {
+			if consumer.hasFlag(flagPrefixDiverged) && prevLink != nil && consumerHasPrefixDep(consumer, prevLink, p) {
+				prevLink.nextDep = nextLink.nextDep
+				if nextLink.isInLive() {
+					producerRemoveLiveConsumerLink(nextLink)
+				}
+				consumer.recycleLink(nextLink)
+				return
+			}
 			consumer.producersTail = nextLink
 			nextLink.depVersion = p.version
 			return
 		}
 	}
 
-	if prevLink != nil {
-		for cur := consumer.producersHead; ; cur = cur.nextDep {
-			if cur.dep == p {
-				return
-			}
-			if cur == prevLink || cur.nextDep == nil {
-				break
-			}
-		}
+	if prevLink != nil && consumerHasPrefixDep(consumer, prevLink, p) {
+		return
 	}
 
+	if nextLink != nil {
+		consumer.addFlag(flagPrefixDiverged)
+	}
 	newLink := consumer.allocLink(p, p.version, nextLink)
 	consumer.producersTail = newLink
 	if prevLink != nil {
@@ -319,7 +337,7 @@ func producerUpdateValueVersion(c *consumerNode) {
 	}
 
 	if c.flags&(flagDirty|flagUnset|flagMustPoll) == 0 {
-		if (c.flags&flagLive != 0 && c.flags&flagCycleErrored == 0) || c.lastCleanEpoch == rt.graphEpoch {
+		if c.flags&flagCycleErrored == 0 && (c.flags&flagLive != 0 || c.lastCleanEpoch == rt.graphEpoch) {
 			return
 		}
 	}
@@ -369,6 +387,16 @@ func consumerPollProducersForChange(c *consumerNode) bool {
 	return false
 }
 
+func nextNotifyConsumerLink(p *producerNode, link, prev *dependencyLink) *dependencyLink {
+	if link.dep == p && link.isInLive() {
+		return link.nextSub
+	}
+	if prev != nil && prev.dep == p && prev.isInLive() {
+		return prev.nextSub
+	}
+	return p.consumersHead
+}
+
 func producerNotifyConsumers(p *producerNode) {
 	if p.consumersHead == nil {
 		return
@@ -377,11 +405,11 @@ func producerNotifyConsumers(p *producerNode) {
 	rt := p.rt
 	prev := rt.inNotificationPhase
 	rt.inNotificationPhase = true
-	var curNext *dependencyLink
+	var curLink, curPrev *dependencyLink
 	completed := false
 	defer func() {
-		if !completed {
-			for link := curNext; link != nil; link = link.nextSub {
+		if !completed && curLink != nil {
+			for link := nextNotifyConsumerLink(p, curLink, curPrev); link != nil; link = link.nextSub {
 				if sub := link.sub; sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
 					consumerMarkDirtyRecover(sub)
 				}
@@ -391,12 +419,15 @@ func producerNotifyConsumers(p *producerNode) {
 	}()
 
 	for link := p.consumersHead; link != nil; {
-		curNext = link.nextSub
+		curLink = link
+		curPrev = link.prevSub
 		sub := link.sub
 		if sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
 			consumerMarkDirty(sub)
+			link = nextNotifyConsumerLink(p, curLink, curPrev)
+			continue
 		}
-		link = curNext
+		link = link.nextSub
 	}
 	completed = true
 }
@@ -405,15 +436,23 @@ func consumerMarkDirtyRecover(c *consumerNode) {
 	if c.hasFlag(flagDisposed) {
 		return
 	}
-	c.addFlag(flagDirty)
+	if c.hasFlag(flagDefaultEffect) {
+		c.addFlag(flagDirty)
+		if w, ok := c.hooks.(*Watch); ok {
+			enqueueDefaultEffect(w)
+		}
+		return
+	}
+	if c.hasFlag(flagAlwaysLive) {
+		return
+	}
+	if c.hasFlag(flagMustPoll) {
+		return
+	}
+	c.addFlag(flagMustPoll)
 	for link := c.consumersHead; link != nil; link = link.nextSub {
 		if sub := link.sub; sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
 			consumerMarkDirtyRecover(sub)
-		}
-	}
-	if c.hasFlag(flagDefaultEffect) && !c.hasFlag(flagDisposed) {
-		if w, ok := c.hooks.(*Watch); ok {
-			enqueueDefaultEffect(w)
 		}
 	}
 }
@@ -423,9 +462,31 @@ func consumerMarkDirty(c *consumerNode) {
 		return
 	}
 	c.addFlag(flagDirty)
+	completed := false
+	defer func() {
+		if !completed {
+			c.removeFlag(flagDirty)
+			if !c.hasFlag(flagAlwaysLive) {
+				c.addFlag(flagMustPoll)
+			}
+		}
+	}()
 	producerNotifyConsumers(&c.producerNode)
 	if c.hooks != nil {
 		c.hooks.markedDirty()
+	}
+	completed = true
+}
+
+func clearUpstreamDirtyFirewall(c *consumerNode) {
+	for link := c.producersHead; link != nil; link = link.nextDep {
+		if up := link.dep.asConsumer(); up != nil && !up.hasFlag(flagAlwaysLive) {
+			if up.hasFlag(flagDirty) {
+				up.removeFlag(flagDirty)
+				up.addFlag(flagMustPoll)
+				clearUpstreamDirtyFirewall(up)
+			}
+		}
 	}
 }
 

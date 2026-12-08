@@ -25,6 +25,9 @@ func (r ReadonlySignal[T]) Get() T {
 
 // String formats the current signal value and optional DebugName.
 func (r ReadonlySignal[T]) String() string {
+	if r.reader == nil {
+		return "[ReadonlySignal: <nil>]"
+	}
 	return r.reader.String()
 }
 
@@ -104,11 +107,17 @@ func (s *Signal[T]) AsReadonly() ReadonlySignal[T] {
 
 // String formats the current signal value and optional DebugName.
 func (s *Signal[T]) String() string {
+	if s == nil || s.rt == nil {
+		return "[Signal: <nil>]"
+	}
 	rt := s.rt
-	rt.checkGoroutine("Signal.String", s.debugName)
+	rt.enterGoroutine("Signal.String", s.debugName)
+	defer rt.leaveGoroutine()
 	if rt.inNotificationPhase {
 		panic("signals: cannot read signals during notification phase")
 	}
+	prevConsumer, prevWatch := rt.pauseReactiveContext()
+	defer rt.resumeReactiveContext(prevConsumer, prevWatch)
 	if s.debugName != "" {
 		return fmt.Sprintf("[Signal (%s): %v]", s.debugName, s.value)
 	}

@@ -554,4 +554,81 @@ func TestComputed(t *testing.T) {
 		assert.Equal(t, 150, linked.Get())
 		assert.Equal(t, []int{43, 51}, liveSeen)
 	})
+
+	t.Run("same-epoch Effect attached after cycle panic recovers when cycle breaks, and unrelated writes preserve LinkedSignal override", func(t *testing.T) {
+		rt := NewRuntime()
+		// 1. Reading a cyclic Computed first and attaching an Effect in the same graphEpoch must still wire live links.
+		s := rt.NewSignal(true)
+		var a, b *Computed[int]
+		a = rt.NewComputed(func() int {
+			if !s.Get() {
+				return 42
+			}
+			return b.Get() + 1
+		})
+		b = rt.NewComputed(func() int {
+			return a.Get() * 2
+		})
+
+		assert.PanicsWithValue(t, cyclePanicMsg, func() { _ = a.Get() })
+
+		var seen []int
+		eff := rt.Effect(func() {
+			defer func() { _ = recover() }()
+			seen = append(seen, b.Get())
+		})
+		defer eff.Destroy()
+		assert.Empty(t, seen)
+
+		s.Set(false)
+		assert.Equal(t, []int{84}, seen, "Effect attached to cycle-errored Computed in same epoch must fire when cycle breaks")
+
+		// 2. Unrelated signal writes must not bump version of an already cycle-errored Computed and wipe LinkedSignal.Set override.
+		cyc := rt.NewSignal(true)
+		unrelated := rt.NewSignal(0)
+		var ca *Computed[int]
+		var ls *LinkedSignal[int]
+		ca = rt.NewComputed(func() int {
+			if !cyc.Get() {
+				return 5
+			}
+			return ls.Get() + 1
+		})
+		ls = rt.NewLinkedSignal(func() int {
+			return ca.Get() * 10
+		})
+
+		ls.Set(999)
+		assert.Equal(t, 999, ls.Get())
+
+		unrelated.Set(1)
+		assert.Equal(t, 999, ls.Get(), "unrelated signal write must not wipe LinkedSignal manual override")
+
+		cyc.Set(false)
+		assert.Equal(t, 50, ls.Get(), "actual upstream signal change breaking cycle resets LinkedSignal normally")
+
+		// 3. Also exercise LinkedSignal <-> LinkedSignal cycle so linked_signal.go's own wasCycleErrored branch is covered.
+		cyc2 := rt.NewSignal(true)
+		unrelated2 := rt.NewSignal(0)
+		var lsA, lsB *LinkedSignal[int]
+		lsA = rt.NewLinkedSignal(func() int {
+			if !cyc2.Get() {
+				return 7
+			}
+			return lsB.Get() + 1
+		})
+		lsB = rt.NewLinkedSignalWithPrev(
+			lsA.Get,
+			func(src int, _ *LinkedPrevious[int, int]) int {
+				return src * 10
+			},
+		)
+
+		lsB.Set(777)
+		assert.Equal(t, 777, lsB.Get())
+		unrelated2.Set(1)
+		assert.Equal(t, 777, lsB.Get(), "unrelated signal write must not bump cycle-errored LinkedSignal version and wipe lsB override")
+		cyc2.Set(false)
+		assert.Equal(t, 70, lsB.Get())
+	})
 }

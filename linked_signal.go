@@ -107,6 +107,9 @@ func (l *LinkedSignal[T]) AsReadonly() ReadonlySignal[T] {
 
 // String formats the current linked signal value and optional DebugName.
 func (l *LinkedSignal[T]) String() string {
+	if l == nil || l.h == nil {
+		return "[LinkedSignal: <nil>]"
+	}
 	return l.h.String()
 }
 
@@ -253,8 +256,10 @@ func (l *linkedSignalNode[S, D]) String() string {
 	rt := l.rt
 	rt.enterGoroutine("LinkedSignal.String", l.debugName)
 	defer rt.leaveGoroutine()
+	prevConsumer, prevWatch := rt.pauseReactiveContext()
+	defer rt.resumeReactiveContext(prevConsumer, prevWatch)
 
-	val := rt.Untrack(l.Get)
+	val := l.Get()
 	if l.debugName != "" {
 		return fmt.Sprintf("[LinkedSignal (%s): %v]", l.debugName, val)
 	}
@@ -272,6 +277,7 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	oldVal := l.value
 	oldSrc := l.sourceValue
 	oldState := l.state
+	wasCycleErrored := l.hasFlag(flagCycleErrored)
 	oldValid := oldState == stateValue
 	oldHasPrev := oldValid && l.hasSource
 	l.state = stateComputing
@@ -328,12 +334,16 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 		l.err = caughtErr
 		l.state = stateErrored
 		l.removeFlag(flagUnset)
+		isCycle := false
 		if msg, ok := caughtErr.(string); ok && msg == cyclePanicMsg {
+			isCycle = true
 			l.addFlag(flagCycleErrored)
 		} else {
 			l.removeFlag(flagCycleErrored)
 		}
-		l.version++
+		if !(wasCycleErrored && isCycle) {
+			l.version++
+		}
 		return
 	}
 

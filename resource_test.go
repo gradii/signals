@@ -725,4 +725,173 @@ func TestResource(t *testing.T) {
 		assert.Nil(t, wpParam.Value(), "destroyed Resource must not pin last request R in paramsComp/extReq/state while *Resource[T] is retained")
 		runtime.KeepAlive(heavyRes)
 	})
+
+	t.Run("DestroyRef batches teardowns without re-running co-owned Effects, Resource.Destroy scrubs memory before flush panic, and NewResource unwinds on flush panic", func(t *testing.T) {
+		// 1. Default synchronous Runtime: DestroyRef.Destroy() must NOT spuriously re-run an Effect registered earlier on the same DestroyRef.
+		rtSync := NewRuntime()
+		dRef := rtSync.NewDestroyRef()
+		var res *Resource[int]
+		effRuns := 0
+		gate := rtSync.NewSignal(false)
+		_ = rtSync.Effect(func() {
+			effRuns++
+			if gate.Get() && res != nil {
+				_ = res.Status()
+			}
+		}, EffectOptions{DestroyRef: dRef})
+
+		blockCh := make(chan struct{})
+		res = rtSync.NewResource(
+			nil,
+			func(ctx context.Context, _ struct{}) (int, error) {
+				<-ctx.Done()
+				close(blockCh)
+				return 0, ctx.Err()
+			},
+			ResourceOptions[int]{DestroyRef: dRef},
+		)
+		gate.Set(true)
+		assert.Equal(t, 2, effRuns)
+
+		dRef.Destroy()
+		<-blockCh
+		assert.Equal(t, 2, effRuns, "DestroyRef.Destroy must batch teardowns so res.Destroy does not re-run co-owned Effect mid-teardown")
+
+		// 2. Resource.Destroy() clears cached valueComp before synchronous downstream Effect flush panics,
+		//    and Resolved -> Error transition also releases previous resolved T from valueComp.
+		type bigChunk [1 << 16]byte
+		rtLoop, flushUntil := withTestLoop(t)
+		failMode := rtLoop.NewSignal(false)
+		errRes := rtLoop.NewResource(
+			failMode.Get,
+			func(ctx context.Context, shouldFail bool) (*bigChunk, error) {
+				if shouldFail {
+					return nil, errors.New("load failed")
+				}
+				return new(bigChunk), nil
+			},
+		)
+		defer errRes.Destroy()
+
+		flushUntil(func() bool { return !errRes.IsLoading() })
+		_, initErr := errRes.Get()
+		require.NoError(t, initErr)
+		wpErrTransition := weak.Make(errRes.Value())
+
+		failMode.Set(true)
+		flushUntil(func() bool { return !errRes.IsLoading() })
+		assert.Equal(t, ResourceError, errRes.Status())
+		forceGC()
+		assert.Nil(t, wpErrTransition.Value(), "transitioning ResourceResolved -> ResourceError must clear previous resolved T from valueComp")
+		runtime.KeepAlive(errRes)
+
+		// Also verify Resolved -> Idle (opt-out), Resolved -> Loading, and Error -> Local/Resolved scrub stale projections for GC.
+		optState := rtLoop.NewSignal("active")
+		slowGate := make(chan struct{})
+		transRes := rtLoop.NewResourceWithOpt(
+			func() (string, bool) {
+				m := optState.Get()
+				if m == "idle" {
+					return "", false
+				}
+				return m, true
+			},
+			func(ctx context.Context, req ResourceRequest[string]) (*bigChunk, error) {
+				switch req.Params {
+				case "slow":
+					select {
+					case <-slowGate:
+						return new(bigChunk), nil
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+				case "err":
+					return nil, &customBigError{payload: new(bigChunk)}
+				default:
+					return new(bigChunk), nil
+				}
+			},
+		)
+		defer transRes.Destroy()
+
+		flushUntil(func() bool { return !transRes.IsLoading() })
+		wpIdle := weak.Make(transRes.Value())
+		optState.Set("idle")
+		rtLoop.Flush()
+		assert.Equal(t, ResourceIdle, transRes.Status())
+		forceGC()
+		assert.Nil(t, wpIdle.Value(), "Resolved -> Idle opt-out must scrub previous T from valueComp")
+
+		optState.Set("active2")
+		flushUntil(func() bool { return !transRes.IsLoading() })
+		wpLoading := weak.Make(transRes.Value())
+		optState.Set("slow")
+		rtLoop.Flush()
+		assert.Equal(t, ResourceLoading, transRes.Status())
+		forceGC()
+		assert.Nil(t, wpLoading.Value(), "Resolved -> Loading must scrub previous T from valueComp")
+
+		optState.Set("err")
+		flushUntil(func() bool { return !transRes.IsLoading() })
+		wpBigErr := makeWeakFromResourceErr[bigChunk](transRes)
+		transRes.Set(new(bigChunk))
+		assert.Equal(t, ResourceLocal, transRes.Status())
+		forceGC()
+		assert.Nil(t, wpBigErr.Value(), "Error -> Local must scrub previous error payload from errComp and valueComp.err")
+		close(slowGate)
+		runtime.KeepAlive(transRes)
+
+		// Also verify Destroy clears valueComp even when an external synchronous Effect panics on ResourceIdle transition.
+		rtPanic := NewRuntime()
+		pRes := rtPanic.NewResource(nil, func(ctx context.Context, _ struct{}) (*bigChunk, error) {
+			return new(bigChunk), nil
+		})
+		pRes.Set(new(bigChunk))
+		wpDestroyPanic := weak.Make(pRes.Value())
+		armed := false
+		extEff := rtPanic.Effect(func() {
+			st := pRes.Status()
+			if armed && st == ResourceIdle {
+				panic("downstream idle panic")
+			}
+		})
+		defer extEff.Destroy()
+		armed = true
+		assert.PanicsWithValue(t, "downstream idle panic", func() {
+			pRes.Destroy()
+		})
+		forceGC()
+		assert.Nil(t, wpDestroyPanic.Value(), "Resource.Destroy must clear internal caches even if downstream Effect panics on flush")
+		runtime.KeepAlive(pRes)
+
+		// 3. NewResource unwinds and cancels its loader if a pre-queued ScheduleAsync callback panics during initial Effect Batch exit-flush.
+		rtUnwind := NewRuntime()
+		rtUnwind.ScheduleAsync(func() {
+			panic("queued inbox panic")
+		})
+		loaderCancelled := make(chan struct{})
+		assert.PanicsWithValue(t, "queued inbox panic", func() {
+			_ = rtUnwind.NewResource(nil, func(ctx context.Context, _ struct{}) (int, error) {
+				<-ctx.Done()
+				close(loaderCancelled)
+				return 0, ctx.Err()
+			})
+		})
+		select {
+		case <-loaderCancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("unreturned NewResource must cancel in-flight loader when Batch exit-flush panics")
+		}
+	})
+}
+
+type customBigError struct {
+	payload any
+}
+
+func (e *customBigError) Error() string { return "custom big error" }
+
+func makeWeakFromResourceErr[T any](res *Resource[*T]) weak.Pointer[T] {
+	errObj := res.Error().(*customBigError)
+	return weak.Make(errObj.payload.(*T))
 }

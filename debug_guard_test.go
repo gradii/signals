@@ -150,4 +150,66 @@ func TestDebugCrossGoroutineGuard(t *testing.T) {
 		s.Set(2)
 		assert.Equal(t, 2, s.Get())
 	})
+
+	t.Run("enterGoroutine guards active callback execution in Untrack, UntrackDo, SetScheduler, DestroyRef.OnDestroy, and Signal.String on unbound Runtime", func(t *testing.T) {
+		assertActiveGuard := func(name string, runOnG1 func(rt *Runtime, probe *Signal[int], checkG2 func())) {
+			rt := NewRuntime() // intentionally NOT calling BindGoroutine: relies purely on enterGoroutine/leaveGoroutine
+			probe := rt.NewSignal(1, SignalOptions[int]{DebugName: name})
+			checkG2 := func() {
+				var g2Panic any
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					defer func() { g2Panic = recover() }()
+					_ = probe.Get()
+				}()
+				<-done
+				_, ok := g2Panic.(*CrossGoroutineError)
+				require.True(t, ok, "%s must mark activeOwnerGID via enterGoroutine so concurrent G2 access panics with *CrossGoroutineError (got %T)", name, g2Panic)
+			}
+			runOnG1(rt, probe, checkG2)
+		}
+
+		assertActiveGuard("Untrack", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
+			_ = rt.Untrack(func() int {
+				checkG2()
+				return 1
+			})
+		})
+
+		assertActiveGuard("UntrackDo", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
+			rt.UntrackDo(func() {
+				checkG2()
+			})
+		})
+
+		assertActiveGuard("SetScheduler", func(rt *Runtime, probe *Signal[int], checkG2 func()) {
+			rt.SetScheduler(func(func()) {})
+			_ = rt.Effect(func() { _ = probe.Get() })
+			probe.Set(2) // leaves pending work so subsequent SetScheduler invokes callback synchronously on G1
+			rt.SetScheduler(func(func()) {
+				checkG2()
+			})
+		})
+
+		assertActiveGuard("DestroyRef.OnDestroy(already-destroyed)", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
+			d := rt.NewDestroyRef()
+			d.Destroy()
+			d.OnDestroy(func() {
+				checkG2()
+			})
+		})
+
+		assertActiveGuard("Signal.String", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
+			s := rt.NewSignal(customStringerFunc(func() string {
+				checkG2()
+				return "ok"
+			}))
+			_ = s.String()
+		})
+	})
 }
+
+type customStringerFunc func() string
+
+func (f customStringerFunc) String() string { return f() }

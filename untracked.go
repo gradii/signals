@@ -7,7 +7,8 @@ func (rt *Runtime) Untrack[T any](fn func() T) T {
 	if fn == nil {
 		panic("signals: Untrack fn cannot be nil")
 	}
-	rt.checkGoroutine("Runtime.Untrack", "")
+	rt.enterGoroutine("Runtime.Untrack", "")
+	defer rt.leaveGoroutine()
 	prev := rt.setActiveConsumer(nil)
 	defer rt.setActiveConsumer(prev)
 	return fn()
@@ -19,7 +20,8 @@ func (rt *Runtime) UntrackDo(fn func()) {
 	if fn == nil {
 		panic("signals: UntrackDo fn cannot be nil")
 	}
-	rt.checkGoroutine("Runtime.UntrackDo", "")
+	rt.enterGoroutine("Runtime.UntrackDo", "")
+	defer rt.leaveGoroutine()
 	prev := rt.setActiveConsumer(nil)
 	defer rt.setActiveConsumer(prev)
 	fn()

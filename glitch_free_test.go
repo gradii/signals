@@ -109,4 +109,86 @@ func TestGlitchFree(t *testing.T) {
 		}
 		assert.Equal(t, 1, aSubs)
 	})
+
+	t.Run("should never accumulate duplicate links across alternating read-order permutations ([A,B] <-> [B,A,B])", func(t *testing.T) {
+		rt := NewRuntime()
+		flip := rt.NewSignal(false)
+		a := rt.NewSignal(1)
+		b := rt.NewSignal(10)
+
+		comp := rt.NewComputed(func() int {
+			if !flip.Get() {
+				return a.Get() + b.Get() + a.Get() + b.Get()
+			}
+			return b.Get() + a.Get() + b.Get() + a.Get() + b.Get()
+		})
+		ref := rt.Effect(func() { _ = comp.Get() })
+		defer ref.Destroy()
+
+		for i := range 50 {
+			flip.Set(i%2 == 0)
+			a.Set(i + 1)
+			b.Set((i + 1) * 10)
+			_ = comp.Get()
+		}
+
+		depCount := 0
+		for link := comp.producersHead; link != nil; link = link.nextDep {
+			depCount++
+		}
+		assert.Equal(t, 3, depCount, "Computed reading flip, a, b must retain strictly 3 forward dependency links")
+
+		aSubs := 0
+		for link := a.consumersHead; link != nil; link = link.nextSub {
+			aSubs++
+		}
+		bSubs := 0
+		for link := b.consumersHead; link != nil; link = link.nextSub {
+			bSubs++
+		}
+		assert.Equal(t, 1, aSubs, "Signal a must retain strictly 1 reverse live consumer link")
+		assert.Equal(t, 1, bSubs, "Signal b must retain strictly 1 reverse live consumer link")
+
+		// Also verify >2 dependencies (exercising heap/freeLinks beyond inlineLinks[2]), common prefix divergence
+		// ([X, A, B, C] -> [X, C, A, B, C] -> [B, X, A, B]), and transition from Non-Live to Live mid-permutations.
+		x := rt.NewSignal(100)
+		c := rt.NewSignal(1000)
+		mode := rt.NewSignal(0)
+		poly := rt.NewComputed(func() int {
+			switch mode.Get() {
+			case 0:
+				return x.Get() + a.Get() + b.Get() + c.Get()
+			case 1:
+				return x.Get() + c.Get() + a.Get() + b.Get() + c.Get() + x.Get()
+			default:
+				return b.Get() + x.Get() + a.Get() + b.Get() + a.Get()
+			}
+		})
+		// Exercise Non-Live permutations first:
+		for step := range 15 {
+			mode.Set(step % 3)
+			a.Set(step + 1)
+			_ = poly.Get()
+		}
+		// Attach Live Effect and permute across 30 more waves:
+		polyEff := rt.Effect(func() { _ = poly.Get() })
+		defer polyEff.Destroy()
+		for step := range 30 {
+			mode.Set(step % 3)
+			a.Set(step + 100)
+			b.Set(step + 200)
+			c.Set(step + 300)
+			x.Set(step + 400)
+		}
+		// Final mode is (29 % 3) == 2 -> reads [mode, b, x, a] (strictly 4 distinct deps, 0 links on c!).
+		seenDeps := map[*producerNode]int{}
+		for link := poly.producersHead; link != nil; link = link.nextDep {
+			seenDeps[link.dep]++
+		}
+		assert.Len(t, seenDeps, 4, "poly in mode 2 must have strictly 4 distinct dependencies (mode, b, x, a)")
+		for dep, count := range seenDeps {
+			assert.Equal(t, 1, count, "duplicate forward link found for %v", dep)
+		}
+		assert.Nil(t, c.consumersHead, "dropped branch signal c must have 0 live consumer links")
+	})
 }
