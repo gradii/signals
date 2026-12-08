@@ -2,14 +2,21 @@
 
 package signals
 
-// BindGoroutine pins debug single-goroutine ownership checks to the calling goroutine (no-op in production builds).
-func BindGoroutine() {}
+type runtimeDebugGuard struct{}
 
-// UnbindGoroutine clears explicit debug goroutine pinning (no-op in production builds).
-func UnbindGoroutine() {}
+// BindGoroutine pins debug single-goroutine ownership checks of this Runtime to the calling goroutine (no-op in production builds).
+func (rt *Runtime) BindGoroutine() {
+	rt.mustNotBeNil()
+}
 
-func checkGoroutine(op, debugName string) {}
-func enterGoroutine(op, debugName string) {}
-func leaveGoroutine()                     {}
-func enterResourceLoaderDebug()           {}
-func leaveResourceLoaderDebug()           {}
+// UnbindGoroutine clears explicit debug goroutine pinning on this Runtime (no-op in production builds).
+func (rt *Runtime) UnbindGoroutine() {
+	rt.mustNotBeNil()
+}
+
+func checkNotInLoader(op string)                    {}
+func (rt *Runtime) checkGoroutine(op, name string)  {}
+func (rt *Runtime) enterGoroutine(op, name string)  {}
+func (rt *Runtime) leaveGoroutine()                 {}
+func enterResourceLoaderDebug()                     {}
+func leaveResourceLoaderDebug()                     {}

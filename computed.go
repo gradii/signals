@@ -2,7 +2,7 @@ package signals
 
 import "fmt"
 
-// Computed is a strictly read-only, lazily evaluated memoized signal (232 bytes for int, 1 heap allocation).
+// Computed is a strictly read-only, lazily evaluated memoized signal bound to a Runtime (240 bytes for int, 1 heap allocation).
 type Computed[T any] struct {
 	consumerNode
 
@@ -12,9 +12,10 @@ type Computed[T any] struct {
 	computation func() T
 }
 
-// NewComputed creates a derived read-only signal that lazily evaluates computation on demand
+// NewComputed creates a derived read-only signal bound to rt that lazily evaluates computation on demand
 // and caches its result (or panic) until an upstream dependency changes.
-func NewComputed[T any](computation func() T, options ...SignalOptions[T]) *Computed[T] {
+func (rt *Runtime) NewComputed[T any](computation func() T, options ...SignalOptions[T]) *Computed[T] {
+	rt.mustNotBeNil()
 	if computation == nil {
 		panic("signals: NewComputed computation cannot be nil")
 	}
@@ -22,7 +23,7 @@ func NewComputed[T any](computation func() T, options ...SignalOptions[T]) *Comp
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	checkGoroutine("NewComputed", opts.DebugName)
+	rt.checkGoroutine("Runtime.NewComputed", opts.DebugName)
 
 	flags := flagUnset | flagDirty
 	if opts.Equal == nil && isStrictlyComparableType[T]() {
@@ -34,14 +35,15 @@ func NewComputed[T any](computation func() T, options ...SignalOptions[T]) *Comp
 		computation: computation,
 	}
 	c.state = stateUnset
-	c.initConsumer(opts.DebugName, flags, c)
+	c.initConsumer(rt, opts.DebugName, flags, c)
 	return c
 }
 
 // Get returns the up-to-date value of the computed signal, pulling pending upstream updates if needed.
 func (c *Computed[T]) Get() T {
-	enterGoroutine("Computed.Get", c.debugName)
-	defer leaveGoroutine()
+	rt := c.rt
+	rt.enterGoroutine("Computed.Get", c.debugName)
+	defer rt.leaveGoroutine()
 
 	producerUpdateValueVersion(&c.consumerNode)
 	producerAccessed(&c.producerNode)
@@ -54,10 +56,11 @@ func (c *Computed[T]) Get() T {
 
 // String formats the current computed value and optional DebugName without tracking a dependency.
 func (c *Computed[T]) String() string {
-	enterGoroutine("Computed.String", c.debugName)
-	defer leaveGoroutine()
+	rt := c.rt
+	rt.enterGoroutine("Computed.String", c.debugName)
+	defer rt.leaveGoroutine()
 
-	val := Untrack(c.Get)
+	val := rt.Untrack(c.Get)
 	if c.debugName != "" {
 		return fmt.Sprintf("[Computed (%s): %v]", c.debugName, val)
 	}
@@ -71,23 +74,24 @@ func (c *Computed[T]) recomputeValue() {
 		panic(cyclePanicMsg)
 	}
 
+	rt := c.rt
 	oldVal := c.value
 	oldState := c.state
 	c.state = stateComputing
 	c.addFlag(flagUnset)
 
-	prevConsumer := consumerBeforeComputation(&c.consumerNode)
+	prevConsumer := rt.consumerBeforeComputation(&c.consumerNode)
 	var newVal T
 	wasEqual := false
 	panicked := false
 	var caughtErr any
 
 	func() {
-		inComputedDepth++
+		rt.inComputedDepth++
 		defer func() {
-			inComputedDepth--
+			rt.inComputedDepth--
 		}()
-		defer consumerAfterComputation(&c.consumerNode, prevConsumer)
+		defer rt.consumerAfterComputation(&c.consumerNode, prevConsumer)
 		defer func() {
 			if rec := recover(); rec != nil {
 				if _, isCross := rec.(*CrossGoroutineError); isCross {

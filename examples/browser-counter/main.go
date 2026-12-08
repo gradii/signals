@@ -10,10 +10,11 @@ import (
 
 func main() {
 	doc := js.Global().Get("document")
+	rt := signals.NewRuntime()
 
-	count := signals.NewSignal(0)
+	count := rt.NewSignal(0)
 
-	signals.Effect(func() {
+	rt.Effect(func() {
 		doc.Call("getElementById", "count").Set("textContent", count.Get())
 	})
 

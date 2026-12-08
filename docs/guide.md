@@ -2,28 +2,28 @@
 
 **English** | [简体中文](./guide.zh-CN.md) | [Back to README](../README.md)
 
-`signals` is a **zero-dependency, lock-free single-goroutine, zero-steady-state-allocation (`0 allocs/op`)** fine-grained reactive state runtime for Go 1.27+. Its two-phase push-pull graph algorithm and core primitives map directly to Angular Signals (`Signal`, `Computed`, `LinkedSignal`, `Watch`/`Effect`, `DestroyRef`, `Untrack`, `Batch`/`Flush`/`SetScheduler`), augmented with `Resource` and `ScheduleAsync` to bridge Go's concurrent background goroutines safely.
+`signals` is a **zero-dependency, per-`Runtime` lock-free single-goroutine, zero-steady-state-allocation (`0 allocs/op`)** fine-grained reactive state library for Go 1.27+, with **zero mutable package-level global variables**. Its two-phase push-pull graph algorithm and core primitives map directly to Angular Signals (`Signal`, `Computed`, `LinkedSignal`, `Watch`/`Effect`, `OnCleanup`, `DestroyRef`, `Untrack`, `Batch`/`Flush`/`SetScheduler`), encapsulated inside an explicit `*signals.Runtime` and augmented with `Resource` and `ScheduleAsync` to bridge Go's concurrent background goroutines safely.
 
 ---
 
 ## Table of Contents
 
 1. [Design Philosophy & Graph Architecture](#1-design-philosophy--graph-architecture)
-   - [Why a Pure Single-Goroutine Lock-Free Model](#11-why-a-pure-single-goroutine-lock-free-model)
+   - [Why an Explicit Per-`Runtime` Single-Goroutine Lock-Free Model](#11-why-an-explicit-per-runtime-single-goroutine-lock-free-model)
    - [Glitch-Free Two-Phase Push-Pull Algorithm](#12-glitch-free-two-phase-push-pull-algorithm)
    - [Live vs. Non-Live Node Lifecycle & Automatic GC](#13-live-vs-non-live-node-lifecycle--automatic-gc)
 2. [Core Reactive Primitives Reference](#2-core-reactive-primitives-reference)
-   - [`Signal` & `ReadonlySignal`: Writable State](#21-signal--readonlysignal-writable-state)
+   - [`Runtime`, `Signal`, & `ReadonlySignal`: Isolated Graph & Writable State](#21-runtime-signal--readonlysignal-isolated-graph--writable-state)
    - [Three-Tier Equality Strategy (`EqualFn`)](#22-three-tier-equality-strategy-equalfn)
    - [`Computed`: Lazy Pure Derived Signals](#23-computed-lazy-pure-derived-signals)
    - [`LinkedSignal`: Writable Derived Signals](#24-linkedsignal-writable-derived-signals)
-   - [`Effect`, `DestroyRef`, & Low-Level `CreateWatch`](#25-effect-destroyref--low-level-createwatch)
+   - [`Effect`, `OnCleanup`, `DestroyRef`, & Low-Level `CreateWatch`](#25-effect-oncleanup-destroyref--low-level-createwatch)
    - [`Untrack` & `UntrackDo`: Non-Reactive Reads](#26-untrack--untrackdo-non-reactive-reads)
    - [`Batch`, `Flush`, & `SetScheduler`: Coalescing & Frame Loops](#27-batch-flush--setscheduler-coalescing--frame-loops)
 3. [Concurrency Model & Cross-Goroutine Patterns](#3-concurrency-model--cross-goroutine-patterns)
-   - [Single-Goroutine Ownership Contract & Thread-Safety Matrix](#31-single-goroutine-ownership-contract--thread-safety-matrix)
+   - [Per-`Runtime` Single-Goroutine Ownership Contract & Thread-Safety Matrix](#31-per-runtime-single-goroutine-ownership-contract--thread-safety-matrix)
    - [Reading Reactive State for Background Work](#32-reading-reactive-state-for-background-work)
-   - [Pattern 1: `ScheduleAsync` + `SetScheduler` + `Flush` Event Loop](#33-pattern-1-scheduleasync--setscheduler--flush-event-loop)
+   - [Pattern 1: `rt.ScheduleAsync` + `rt.SetScheduler` + `rt.Flush` Event Loop](#33-pattern-1-rtscheduleasync--rtsetscheduler--rtflush-event-loop)
    - [Pattern 2: `Resource` Declarative Concurrent Loaders](#34-pattern-2-resource-declarative-concurrent-loaders)
 4. [Debug Single-Goroutine Ownership Guard (`-race` / `-tags=sigdebug`)](#4-debug-single-goroutine-ownership-guard--race---tagssigdebug)
 5. [Memory Layout, Zero-Allocation Mechanics, & Benchmarks](#5-memory-layout-zero-allocation-mechanics--benchmarks)
@@ -33,21 +33,21 @@
 
 ## 1. Design Philosophy & Graph Architecture
 
-### 1.1 Why a Pure Single-Goroutine Lock-Free Model
+### 1.1 Why an Explicit Per-`Runtime` Single-Goroutine Lock-Free Model
 
-In UI renderers, WebAssembly frontends, 60/120 FPS game loops, TUI event loops (such as BubbleTea), and actor-style state machines, 99% of state derivations and view side-effects execute synchronously on a **single main event-loop goroutine**. Embedding `sync.RWMutex` locks and per-call goroutine ID lookups inside every reactive node has severe drawbacks:
+In UI renderers, WebAssembly frontends, 60/120 FPS game loops, TUI event loops (such as BubbleTea), SSR workers, and actor-style state machines, 99% of state derivations and view side-effects for a given session execute synchronously on **one event-loop goroutine**.
 
-- It doubles `Signal` struct size, overflowing a single 64-byte CPU L1 cache line;
-- It adds atomic synchronization overhead to every clean `Computed.Get()` read;
-- Mutating a reactive DAG concurrently from arbitrary goroutines introduces domain-level data races and mid-frame tearing/glitches.
+At the same time, Go programs routinely host **multiple independent reactive sessions in parallel** inside a single process (for example: `t.Parallel()` unit tests, multi-client SSH/TUI servers, per-request SSR pipelines, or independent actors). Storing tracking stacks or dirty queues in package-level globals forces either global mutexes or race conditions across sessions, whereas embedding `sync.RWMutex` locks inside every `Signal` node bloats memory and slows down every read.
 
-`signals` enforces a clean separation of concerns:
-- **100% Lock-Free Reactive Graph**: All node reads, writes, dependency tracking, version checks, and `Effect` flushes run on the owning goroutine without mutexes or atomic writes.
-- **Explicit Concurrent I/O Boundary**: The **only `sync.Mutex` in the entire package** guards the double-buffered async delivery inbox (`ScheduleAsync` / `Resource` completions), short-circuited by an `atomic.Bool` (`hasInbox`) so `Flush()` never even touches the lock when no background deliveries are pending.
+`signals` solves both problems cleanly by making `*signals.Runtime` mandatory (`rt := signals.NewRuntime()`):
+
+- **Zero Mutable Package-Level Globals**: Every tracking cursor (`activeConsumer`, `executingWatch`), epoch counter (`graphEpoch`), dirty `Effect` queue, scheduler hook, debug goroutine guard, and async delivery inbox lives inside `*signals.Runtime`. Separate `Runtime` instances share **zero** mutable state and run concurrently across separate goroutines with zero lock contention.
+- **100% Lock-Free Intra-`Runtime` Graph**: Within a single `Runtime`, all node reads, writes, dependency tracking, version checks, and `rt.Flush()` waves execute on that `Runtime`'s owning goroutine without mutexes or atomic writes.
+- **Explicit Concurrent I/O Boundary**: The **only `sync.Mutex` in a `Runtime`** guards its double-buffered async delivery inbox (`rt.ScheduleAsync` / `rt.NewResource` completions), short-circuited by an `atomic.Bool` (`hasInbox`) so `rt.Flush()` never even touches the lock when no background deliveries are pending.
 
 ### 1.2 Glitch-Free Two-Phase Push-Pull Algorithm
 
-`signals` eliminates diamond-dependency glitches and redundant recomputations via a **Push (eager dirty notification) + Pull (lazy version-polled evaluation)** algorithm:
+Within each `Runtime`, `signals` eliminates diamond-dependency glitches and redundant recomputations via a **Push (eager dirty notification) + Pull (lazy version-polled evaluation)** algorithm:
 
 ```mermaid
 flowchart LR
@@ -59,12 +59,12 @@ flowchart LR
 
 1. **Phase 1: Push (Synchronous Dirty Notification)**
    When `count.Set(newVal)` writes a distinct value:
-   - `count.version++` and the global `graphEpoch++` advance.
-   - Live reverse subscriber links (`consumersHead`) are traversed to set `flagDirty` downstream and enqueue dirty `Watch` / `Effect` nodes.
-   - **No user computations run during Push**: reading any signal while `inNotificationPhase` is active immediately panics, preventing re-entrant notification hazards.
+   - `count.version++` and the owning `Runtime`'s `rt.graphEpoch++` advance.
+   - Live reverse subscriber links (`consumersHead`) are traversed to set `flagDirty` downstream and enqueue dirty `Watch` / `Effect` nodes on `rt`.
+   - **No user computations run during Push**: reading or writing any signal on `rt` while `rt.inNotificationPhase` is active immediately panics, preventing re-entrant notification hazards.
 2. **Phase 2: Pull (Lazy Versioned Polling)**
-   When user code calls `summary.Get()`, or `Flush()` runs a queued `Effect`:
-   - **Global Epoch Fast-Path**: If an unobserved (`Non-Live`) `Computed` is clean and `lastCleanEpoch == graphEpoch` (no signal anywhere in the graph has changed since it was last verified clean), `Get()` returns its cached value in ~3.6 ns without polling upstream dependencies.
+   When user code calls `summary.Get()`, or `rt.Flush()` runs a queued `Effect`:
+   - **Runtime Epoch Fast-Path**: If an unobserved (`Non-Live`) `Computed` is clean and `lastCleanEpoch == rt.graphEpoch` (no signal anywhere in `rt` has changed since it was last verified clean), `Get()` returns its cached value in ~3.6 ns without polling upstream dependencies.
    - **Recursive Version Polling**: If a consumer is dirty, it polls its upstream producers in dependency order. If `count` changes from `2` to `4`, `isEven` recomputes `true == true` and does **not** increment `isEven.version`; any downstream consumer depending solely on `isEven` sees `seenVersion == isEven.version`, clears `flagDirty`, and skips execution completely.
 
 ### 1.3 Live vs. Non-Live Node Lifecycle & Automatic GC
@@ -73,6 +73,7 @@ Memory management in `signals` follows one simple rule: **reverse subscriber poi
 
 | Type | Graph Role | Requires `Destroy()`? | Garbage Collection Behavior |
 | --- | --- | --- | --- |
+| `Runtime` | Isolated Graph & Scheduler | No (stop loop / destroy active `Resource`s) | Collected automatically once unreferenced and in-flight background `Resource` goroutines exit |
 | `Signal[T]` | Producer | No | Collected automatically when unreferenced and unobserved by live watchers |
 | `Computed[T]` | Consumer + Producer | **No** (has no `Destroy`) | **Non-Live** unless observed by an `Effect`/`Watch`; upstream `Signal`s hold **zero pointers** to unobserved `Computed` nodes, so they are GC'd automatically |
 | `LinkedSignal[T]` | Consumer + Writable Producer | **No** | Same as `Computed`: zero reverse links while unobserved, collected automatically by Go GC |
@@ -83,21 +84,26 @@ Memory management in `signals` follows one simple rule: **reverse subscriber poi
 
 ## 2. Core Reactive Primitives Reference
 
-### 2.1 `Signal` & `ReadonlySignal`: Writable State
+### 2.1 `Runtime`, `Signal`, & `ReadonlySignal`: Isolated Graph & Writable State
+
+Every reactive primitive is constructed via a method on `*signals.Runtime` (leveraging Go 1.27 generic methods on `*Runtime`). Calling any reactive constructor or operation on a `nil` `*Runtime` panics immediately with `"signals: Runtime cannot be nil"`.
 
 ```go
+// Create an isolated reactive Runtime (optionally passing RuntimeOptions{Scheduler: ...})
+rt := signals.NewRuntime()
+
 // Basic writable Signal for any type T
-count := signals.NewSignal(0)
+count := rt.NewSignal(0)
 
 // Signal with custom equality predicate and debug label
-user := signals.NewSignal(User{ID: 1, Name: "Ada"}, signals.SignalOptions[User]{
+user := rt.NewSignal(User{ID: 1, Name: "Ada"}, signals.SignalOptions[User]{
     DebugName: "currentUser",
     Equal: func(a, b User) bool {
         return a.ID == b.ID && a.Name == b.Name
     },
 })
 
-// Read value (records a dependency if inside an active Computed, LinkedSignal, or Effect)
+// Read value (records a dependency if inside an active Computed, LinkedSignal, or Effect on the same Runtime)
 v := count.Get()
 
 // Write new value (no-op if equal to current value: does not bump version or notify consumers)
@@ -117,7 +123,7 @@ _ = ro.Get()
 
 Whenever `Signal.Set`, `Computed`, `LinkedSignal`, or `Resource.Set` evaluates whether a value changed, `signals` applies three tiers in order:
 
-1. **Custom `EqualFn[T]` (Highest Priority)**: If `Options.Equal != nil`, executes `Equal(oldVal, newVal)` inside an untracked context.
+1. **Custom `EqualFn[T]` (Highest Priority)**: If `Options.Equal != nil`, executes `Equal(oldVal, newVal)` inside an isolated non-reactive context.
 2. **Strictly Comparable Zero-Alloc Fast-Path (Default)**: At node construction, `reflect.TypeFor[T]()` checks once whether `T` is strictly comparable (`bool`, numeric types, `string`, pointers, channels, or `struct`s / `array`s whose fields are all strictly comparable). If so, `flagComparable` is set and runtime comparisons execute `any(a) == any(b)` on the stack (**0 reflection, 0 heap allocations**), while treating IEEE-754 `float32`/`float64` `NaN == NaN` as equal (including defined float types, aligned with Angular's `Object.is`). Structs/arrays containing `interface{}` fields are excluded from this flag so uncomparable dynamic interface payloads can never cause a runtime `==` panic.
 3. **Dynamic / Uncomparable Safe Fallback**: For `slice`, `map`, `func`, or interface-bearing types without a custom `Equal`, `signals` safely falls back to runtime type checking + `reflect.DeepEqual(a, b)`.
 
@@ -125,13 +131,13 @@ Whenever `Signal.Set`, `Computed`, `LinkedSignal`, or `Resource.Set` evaluates w
 
 ### 2.3 `Computed`: Lazy Pure Derived Signals
 
-`Computed[T]` is a **strictly read-only, lazily evaluated, memoized** derivation:
+`Computed[T]` is a **strictly read-only, lazily evaluated, memoized** derivation bound to `rt`:
 
 ```go
-price := signals.NewSignal(100)
-qty := signals.NewSignal(2)
+price := rt.NewSignal(100)
+qty := rt.NewSignal(2)
 
-total := signals.NewComputed(func() int {
+total := rt.NewComputed(func() int {
     return price.Get() * qty.Get()
 }, signals.SignalOptions[int]{
     DebugName: "cartTotal",
@@ -145,18 +151,18 @@ fmt.Println(total.Get()) // 200 (cached fast-path, ~3.6 ns)
 **Key Guarantees:**
 - **Dynamic Dependency Pruning**: If run 1 evaluates `if flag.Get() { return a.Get() } else { return b.Get() }` (tracking `[flag, a]`) and `flag` flips to `false`, run 2 tracks `[flag, b]` and automatically unlinks and recycles the trailing `a` dependency link into the node's inline free list. Subsequent writes to `a` will not dirty this `Computed`.
 - **Panic Memoization & Version Advancement**: If `computation` panics (excluding `*CrossGoroutineError`), the panic payload is cached and `version` increments; repeated `Get()` calls re-panic the cached value until an upstream dependency changes, at which point `Get()` re-evaluates and can either recover cleanly or propagate a new error to recovering consumers.
-- **Strict Write Prohibition**: Mutating any `Signal` / `LinkedSignal` or creating a `Resource` anywhere inside a `Computed` (or `LinkedSignal` derivation) call stack panics with `"signals: cannot write to signals within a computed derivation"` — **even if wrapped inside `Untrack` or `UntrackDo`**.
-- **Cycle Detection**: Self-referential or cyclic chains (`A -> B -> A`) immediately panic with `"signals: Detected cycle in computations."`.
+- **Strict Write Prohibition**: Mutating any `Signal` / `LinkedSignal` or creating a `Resource` on `rt` anywhere inside a `Computed` (or `LinkedSignal` derivation) call stack panics with `"signals: cannot write to signals within a computed derivation"` — **even if wrapped inside `rt.Untrack` or `rt.UntrackDo`**.
+- **Cycle Detection & Recovery**: Self-referential or cyclic chains (`A -> B -> A`) immediately panic with `"signals: Detected cycle in computations."`, preserving live DAG flags so upstream state updates can break the cycle cleanly on later epochs.
 
 ### 2.4 `LinkedSignal`: Writable Derived Signals
 
 `LinkedSignal[T]` models state that **derives its default value from upstream signals (and resets whenever they change) while permitting manual `Set` / `Update` overrides in between** (e.g., an active item selection that resets when the list of items changes).
 
-#### Mode A: Shorthand `NewLinkedSignal`
+#### Mode A: Shorthand `rt.NewLinkedSignal`
 ```go
-items := signals.NewSignal([]string{"A", "B", "C"})
+items := rt.NewSignal([]string{"A", "B", "C"})
 
-activeItem := signals.NewLinkedSignal(func() string {
+activeItem := rt.NewLinkedSignal(func() string {
     list := items.Get()
     if len(list) == 0 {
         return ""
@@ -172,13 +178,13 @@ items.Set([]string{"X", "Y"}) // Upstream items changed -> resets automatically!
 fmt.Println(activeItem.Get()) // "X"
 ```
 
-#### Mode B: History-Aware `NewLinkedSignalWithPrev`
-Use `NewLinkedSignalWithPrev` when reset logic needs to inspect the **previous source value and previous derived/overridden value**:
+#### Mode B: History-Aware `rt.NewLinkedSignalWithPrev`
+Use `rt.NewLinkedSignalWithPrev` when reset logic needs to inspect the **previous source value and previous derived/overridden value**:
 
 ```go
-pageOptions := signals.NewSignal([]int{10, 20, 50})
+pageOptions := rt.NewSignal([]int{10, 20, 50})
 
-pageSize := signals.NewLinkedSignalWithPrev(
+pageSize := rt.NewLinkedSignalWithPrev(
     pageOptions.Get, // source function
     func(opts []int, prev *signals.LinkedPrevious[[]int, int]) int {
         // prev is nil on initial evaluation, after an unoverridden error, or if source has never succeeded before.
@@ -196,8 +202,8 @@ pageSize := signals.NewLinkedSignalWithPrev(
 Configuring `Set: func(newVal D, rawSet func(D))` intercepts `Set` and `Update` calls, allowing you either to apply a clamped local override via `rawSet(...)` or route writes back to upstream signals:
 
 ```go
-celsius := signals.NewSignal(0.0)
-fahrenheit := signals.NewLinkedSignal(
+celsius := rt.NewSignal(0.0)
+fahrenheit := rt.NewLinkedSignal(
     func() float64 { return celsius.Get()*1.8 + 32 },
     signals.LinkedSignalOptions[float64]{
         Set: func(newF float64, rawSet func(float64)) {
@@ -211,25 +217,26 @@ fahrenheit := signals.NewLinkedSignal(
 )
 ```
 
-### 2.5 `Effect`, `DestroyRef`, & Low-Level `CreateWatch`
+### 2.5 `Effect`, `OnCleanup`, `DestroyRef`, & Low-Level `CreateWatch`
 
-#### `Effect` & `OnCleanup`
-`Effect` runs **synchronously once inside an implicit `Batch`** upon creation to establish its initial dependencies, and re-executes whenever tracked dependencies change:
+#### `rt.Effect` & `rt.OnCleanup`
+`rt.Effect` runs **synchronously once inside an implicit `rt.Batch`** upon creation to establish its initial dependencies, and re-executes whenever tracked dependencies on `rt` change:
 
 ```go
-destroyRef := signals.NewDestroyRef()
+destroyRef := rt.NewDestroyRef()
 defer destroyRef.Destroy() // Destroys all bound Effects and Resources in LIFO order
 
-query := signals.NewSignal("golang")
+query := rt.NewSignal("golang")
 
-ref := signals.Effect(func() {
+ref := rt.Effect(func() {
     q := query.Get()
     timer := time.NewTimer(300 * time.Millisecond)
 
     // Runs untracked before the next execution of this Effect, or when Destroy() is called
-    signals.OnCleanup(func() {
+    rt.OnCleanup(func() {
         timer.Stop()
     })
+    _ = q
 }, signals.EffectOptions{
     DestroyRef: destroyRef,
     DebugName:  "searchDebounceEffect",
@@ -238,22 +245,24 @@ _ = ref // Can also be torn down individually at any time via ref.Destroy()
 ```
 
 **Reliability Guarantees:**
-- Signal writes **are allowed** inside `Effect` (`flagAllowWrites`). Wrapping the initial synchronous run in `Batch` ensures self-writes settle cleanly in FIFO waves after dependency tracking completes.
-- `signals.OnCleanup(fn)` binds to the currently executing `Effect` / `Watch` (including inside composable helper functions and `UntrackDo` blocks, while panicking if called outside synchronous execution, during the notification phase, inside a `Computed`/`LinkedSignal` derivation, or inside a cleanup callback itself). Registering a single cleanup allocates **0 extra heap objects**; calling `OnCleanup` multiple times within the same run chains all registered cleanups in order (with `defer` protection so later cleanups still run even if an earlier one panics).
+- Signal writes **are allowed** inside `rt.Effect` (`flagAllowWrites`). Wrapping the initial synchronous run in `rt.Batch` ensures self-writes settle cleanly in FIFO waves after dependency tracking completes.
+- `rt.OnCleanup(fn)` binds to the currently executing `Effect` / `Watch` on `rt` (including inside composable helper functions and `rt.UntrackDo` blocks, while panicking if called outside synchronous execution on `rt`, during the notification phase, inside a `Computed`/`LinkedSignal` derivation, or inside a cleanup callback itself). Registering a single cleanup allocates **0 extra heap objects**; calling `rt.OnCleanup` multiple times within the same run chains all registered cleanups in order (with `defer` protection so later cleanups still run even if an earlier one panics).
+- Passing a `DestroyRef` created by a different `*Runtime` into `EffectOptions` or `ResourceOptions` immediately panics with `"signals: DestroyRef belongs to a different Runtime"`.
 - If an `Effect` panics during its initial constructor run, it automatically detaches from all signals read prior to the panic so no unreachable zombie subscriber leaks.
 - `DestroyRef.Destroy()` isolates panics across callbacks: even if one teardown panics, all remaining `Effect` disconnections and `Resource` context cancellations still execute before the first panic is re-thrown.
 
-#### Low-Level Framework Primitive: `CreateWatch`
-When building custom component renderers with per-component dirty queues instead of the global `Effect` queue, use `CreateWatch`:
+#### Low-Level Framework Primitive: `rt.CreateWatch`
+When building custom component renderers with per-component dirty queues instead of `rt`'s default `Effect` queue, use `rt.CreateWatch`:
 
 ```go
-w := signals.CreateWatch(
+w := rt.CreateWatch(
     func() {
         renderComponentView()
     },
     func(dirtyWatch *signals.Watch) {
         // Invoked during the Push notification phase!
-        // Never read signals or call dirtyWatch.Run() synchronously here — enqueue dirtyWatch (or call dirtyWatch.Destroy() if unmounted).
+        // Never read/write signals or call dirtyWatch.Run() synchronously here — enqueue dirtyWatch
+        // (calling dirtyWatch.Destroy() here is only valid if its OnCleanup does not read/write signals).
         renderQueue = append(renderQueue, dirtyWatch)
     },
     false, // allowSignalWrites: typically false for pure view renderers
@@ -265,104 +274,110 @@ w.Run() // CreateWatch does NOT run automatically; call w.Run() or w.Notify() to
 
 ### 2.6 `Untrack` & `UntrackDo`: Non-Reactive Reads
 
-Use `Untrack` (returning a value) or `UntrackDo` (void block) to read signals inside a `Computed` or `Effect` without subscribing to them:
+Use `rt.Untrack` (returning a value) or `rt.UntrackDo` (void block) to read signals inside a `Computed` or `Effect` without subscribing to them on `rt`:
 
 ```go
 // 1. Value-returning: pass a .Get method value directly
-msg := signals.NewComputed(func() string {
+msg := rt.NewComputed(func() string {
     // Recomputes only when activeTab changes; changes to loggerLevel are ignored
-    return fmt.Sprintf("[%s] tab=%s", signals.Untrack(loggerLevel.Get), activeTab.Get())
+    return fmt.Sprintf("[%s] tab=%s", rt.Untrack(loggerLevel.Get), activeTab.Get())
 })
 
 // 2. Void callback block (commonly used in Effect to read-modify-write another Signal without self-tracking)
-signals.Effect(func() {
+rt.Effect(func() {
     ev := incomingEvent.Get()
-    signals.UntrackDo(func() {
+    rt.UntrackDo(func() {
         eventCount.Set(eventCount.Get() + 1) // Does not subscribe the outer Effect to eventCount
     })
     _ = ev
 })
 ```
 
-> **Architecture Note — `Untrack` vs. Internal Hook Isolation (`pauseReactiveContext`)**:
-> - `Untrack` / `UntrackDo` **only disables signal dependency tracking** (`activeConsumer = nil`) while **keeping the current `Effect` / `Watch` scope (`executingWatch`) active**, so calling `signals.OnCleanup(fn)` inside an `UntrackDo` block within an `Effect` still works as expected.
-> - In Angular, `effect((onCleanup) => ...)` passes `onCleanup` as a local parameter, so external hooks like `equal` cannot access it lexically and `untracked(...)` alone is sufficient. Because `signals` exposes a package-level `signals.OnCleanup(fn)`, node-level and runtime callbacks (`EqualFn`, `LinkedSignalOptions.Set`, `DestroyRef` teardowns, cleanup execution, `SetScheduler`, and `ScheduleAsync` inbox draining) use internal `pauseReactiveContext()` to clear **both** `activeConsumer` and `executingWatch` — ensuring accidental `OnCleanup` calls inside comparators or hooks panic immediately instead of silently attaching to a caller `Effect`.
+> **Architecture Note — `rt.Untrack` vs. Internal Hook Isolation (`rt.pauseReactiveContext`)**:
+> - `rt.Untrack` / `rt.UntrackDo` **only disables signal dependency tracking** (`rt.activeConsumer = nil`) while **keeping the current `Effect` / `Watch` scope (`rt.executingWatch`) active**, so calling `rt.OnCleanup(fn)` inside an `rt.UntrackDo` block within an `rt.Effect` still works as expected.
+> - In Angular, `effect((onCleanup) => ...)` passes `onCleanup` as a local parameter, so external hooks like `equal` cannot access it lexically and `untracked(...)` alone is sufficient. Because `signals` exposes `rt.OnCleanup(fn)` as a method on `*Runtime`, node-level and runtime callbacks (`EqualFn`, `LinkedSignalOptions.Set`, `DestroyRef` teardowns, cleanup execution, owner-goroutine `SetScheduler` wakeups, and `ScheduleAsync` inbox draining) use internal `rt.pauseReactiveContext()` to clear **both** `rt.activeConsumer` and `rt.executingWatch` — ensuring accidental `rt.OnCleanup` calls inside comparators or hooks panic immediately instead of silently attaching to a caller `Effect`.
 
 ### 2.7 `Batch`, `Flush`, & `SetScheduler`: Coalescing & Frame Loops
 
 #### Default Mode (Synchronous Auto-Flush)
-When no custom scheduler is installed (`SetScheduler(nil)`, the default) and outside `Batch`, every state-changing `Signal.Set` automatically runs `Flush()` before returning, making side-effects immediately observable.
+When no custom scheduler is installed (`rt.SetScheduler(nil)`, the default) and outside `rt.Batch`, every state-changing `Signal.Set` automatically runs `rt.Flush()` before returning, making side-effects immediately observable.
 
-Use `Batch` (nestable to arbitrary depth) to coalesce multiple writes into a single flush at the exit of the outermost `Batch`:
+Use `rt.Batch` (nestable to arbitrary depth) to coalesce multiple writes on `rt` into a single flush at the exit of the outermost `Batch`:
 
 ```go
-signals.Batch(func() {
+rt.Batch(func() {
     x.Set(10)
     y.Set(20)
     z.Set(30)
-}) // Dirty Effects and any async inbox items flush once here!
+}) // Dirty Effects and any async inbox items on rt flush once here!
 ```
 
-#### Frame / Event-Loop Driven Mode (`SetScheduler` + `Flush`)
-In GUI toolkits, TUIs, WebAssembly apps, or game engines, install a scheduler hook to coalesce all same-frame signal writes and background completions into one `Flush()` call per frame/tick:
+#### Frame / Event-Loop Driven Mode (`RuntimeOptions.Scheduler` / `rt.SetScheduler` + `rt.Flush`)
+In GUI toolkits, TUIs, WebAssembly apps, or game engines, install a scheduler hook (either at construction via `signals.RuntimeOptions{Scheduler: ...}` or dynamically via `rt.SetScheduler`) to coalesce all same-frame signal writes and background completions into one `rt.Flush()` call per frame/tick:
 
 ```go
-// onSchedule fires at most ONCE per pending cycle (atomic CAS coalescing) until Flush() runs.
-// If pending inbox or effect work already exists when SetScheduler is called, onSchedule fires immediately.
+// onSchedule fires at most ONCE per pending cycle (atomic generation-tagged coalescing) until rt.Flush() runs.
+// Concurrency contract: when ScheduleAsync or Resource is used, onSchedule may be invoked directly on the
+// calling background goroutine — it MUST be goroutine-safe (e.g. non-blocking channel send) and MUST NOT call
+// flush() synchronously from a background goroutine.
+// Note: flush passed to onSchedule is pre-bound once at NewRuntime() (0 closure allocs per wakeup!).
 wakeCh := make(chan struct{}, 1)
-prev := signals.SetScheduler(func(flush func()) {
-    select {
-    case wakeCh <- struct{}{}:
-    default:
-    }
+rt := signals.NewRuntime(signals.RuntimeOptions{
+    Scheduler: func(flush func()) {
+        select {
+        case wakeCh <- struct{}{}:
+        default:
+        }
+    },
 })
-defer signals.SetScheduler(prev)
 
-// Inside your owning goroutine's event loop:
+// Inside rt's owning goroutine event loop:
 for {
     select {
     case <-wakeCh:
-        signals.Flush() // Drains ScheduleAsync/Resource inbox first, then flushes dirty Effects in FIFO waves
+        rt.Flush() // Drains rt.ScheduleAsync/Resource inbox first, then flushes dirty Effects in FIFO waves
     case <-quitCh:
         return
     }
 }
 ```
 
-> **Panic-Safe Queue Preservation & Auto-Rewake**: If the first `Effect` or `ScheduleAsync` callback inside `Flush()` panics and your event loop `recover()`s it, remaining unexecuted `Effect`s and inbox deliveries in that batch are **never lost or zombied** — they are restored to the head of the queue in exact FIFO order, and `customScheduler` is automatically re-notified for the next tick. Runaway self-triggering cycles exceeding `100,000` flush iterations panic with `"signals: possible infinite effect update loop detected"`.
+> **Panic-Safe Queue Preservation & Auto-Rewake**: If the first `Effect` or `ScheduleAsync` callback inside `rt.Flush()` panics and your event loop `recover()`s it, remaining unexecuted `Effect`s and inbox deliveries in that batch are **never lost or zombied** — they are restored to the head of `rt`'s queue in exact FIFO order, and `rt`'s scheduler is automatically re-notified for the next tick. Runaway self-triggering cycles exceeding `100,000` flush iterations panic with `"signals: possible infinite effect update loop detected"`.
 
 ---
 
 ## 3. Concurrency Model & Cross-Goroutine Patterns
 
-### 3.1 Single-Goroutine Ownership Contract & Thread-Safety Matrix
+### 3.1 Per-`Runtime` Single-Goroutine Ownership Contract & Thread-Safety Matrix
 
-The entire reactive graph belongs to **one owning goroutine**. Follow this boundary strictly:
+Concurrency in `signals` operates at two distinct levels:
+1. **Between different `*Runtime` instances**: Completely isolated and parallel-safe. Any number of goroutines may each create and run their own `rt := signals.NewRuntime()` simultaneously without locks.
+2. **Within a single `*Runtime` instance**: That `Runtime` and all primitives created from it belong strictly to **one owning goroutine**:
 
-| Operation / API | Owning Goroutine | Background Goroutines (incl. `Resource` `loader`) |
+| Operation / API (on a given `rt`) | `rt`'s Owning Goroutine | Other Goroutines (incl. `Resource` `loader`) |
 | --- | :---: | :---: |
-| `NewSignal` / `Get` / `Set` / `Update` / `AsReadonly` | ✅ Safe | ❌ **Forbidden** (unsynchronized data race) |
-| `NewComputed` / `Get` | ✅ Safe | ❌ **Forbidden** (`Get` mutates links and memoized state) |
-| `NewLinkedSignal*` / `Get` / `Set` / `Update` | ✅ Safe | ❌ **Forbidden** |
-| `Effect` / `CreateWatch` / `DestroyRef` / `Batch` | ✅ Safe | ❌ **Forbidden** |
-| `Flush()` / `SetScheduler(...)` | ✅ Safe | ❌ **Forbidden** (`Flush` must run on the owning goroutine) |
-| **`ScheduleAsync(fn func())`** | ✅ Safe | ✅ **Thread-safe from ANY goroutine!** |
-| `NewResource` `params` callback | ✅ Runs synchronously on owning goroutine | — |
-| `NewResource` `loader(ctx, req)` callback | — | ✅ Runs concurrently in a background goroutine (never read/write signals inside!) |
+| `rt.NewSignal` / `Get` / `Set` / `Update` / `AsReadonly` | ✅ Safe | ❌ **Forbidden** (unsynchronized data race) |
+| `rt.NewComputed` / `Get` | ✅ Safe | ❌ **Forbidden** (`Get` mutates links and memoized state) |
+| `rt.NewLinkedSignal*` / `Get` / `Set` / `Update` | ✅ Safe | ❌ **Forbidden** |
+| `rt.Effect` / `rt.OnCleanup` / `rt.CreateWatch` / `rt.NewDestroyRef` / `rt.Batch` | ✅ Safe | ❌ **Forbidden** |
+| `rt.Flush()` / `rt.SetScheduler(...)` | ✅ Safe | ❌ **Forbidden** (`rt.Flush` must run on `rt`'s owning goroutine) |
+| **`rt.ScheduleAsync(fn func())`** | ✅ Safe | ✅ **Thread-safe from ANY goroutine!** |
+| `rt.NewResource*` `params` callback | ✅ Runs synchronously on `rt`'s owning goroutine | — |
+| `rt.NewResource*` `loader(ctx, req)` callback | — | ✅ Runs concurrently in a background goroutine (never read/write signals or call `NewRuntime` inside!) |
 
 ### 3.2 Reading Reactive State for Background Work
 
-Background goroutines must **never** hold `*Signal[T]` and call `s.Get()` directly (even read-only access races with multi-word value writes and graph mutations). Always **read plain Go value snapshots on the owning goroutine** and pass plain values into worker goroutines:
+Background goroutines must **never** hold `*Signal[T]` and call `s.Get()` directly (even read-only access races with multi-word value writes and graph mutations). Always **read plain Go value snapshots on `rt`'s owning goroutine** and pass plain values into worker goroutines:
 
 ```go
-// ✅ Correct: capture plain Go value snapshots on the owning goroutine first
+// ✅ Correct: capture plain Go value snapshots on rt's owning goroutine first
 endpoint := apiEndpointSig.Get()
 timeout := timeoutSig.Get()
 
 go func(url string, d time.Duration) {
     res, err := doHTTPRequest(url, d)
-    signals.ScheduleAsync(func() {
-        // Safely mutates signals on the owning goroutine during Flush()
+    rt.ScheduleAsync(func() {
+        // Safely mutates signals on rt's owning goroutine during rt.Flush()
         if err != nil {
             errSig.Set(err)
             return
@@ -372,17 +387,17 @@ go func(url string, d time.Duration) {
 }(endpoint, timeout)
 ```
 
-### 3.3 Pattern 1: `ScheduleAsync` + `SetScheduler` + `Flush` Event Loop
+### 3.3 Pattern 1: `rt.ScheduleAsync` + `rt.SetScheduler` + `rt.Flush` Event Loop
 
-`ScheduleAsync(fn)` bridges arbitrary background goroutines (network readers, timers, file watchers, WebSocket loops) back to the owning goroutine:
+`rt.ScheduleAsync(fn)` bridges arbitrary background goroutines (network readers, timers, file watchers, WebSocket loops) back to `rt`'s owning goroutine:
 
-1. A worker goroutine calls `signals.ScheduleAsync(func() { ... })`, appending the callback to `inboxActive` and setting `hasInbox = true`.
-2. If `SetScheduler` is configured, `ScheduleAsync` wakes your event loop (coalescing concurrent bursts into a single wake signal).
-3. Your owning goroutine runs `signals.Flush()`, swapping out the inbox buffer in O(1), executing all callbacks on the owning goroutine, and flushing all resulting dirty `Effect`s in the same tick.
+1. A worker goroutine calls `rt.ScheduleAsync(func() { ... })`, appending the callback to `rt.inboxActive` and setting `rt.hasInbox = true`.
+2. If a scheduler is configured on `rt`, `rt.ScheduleAsync` wakes `rt`'s event loop (coalescing concurrent bursts into a single wake signal with `0` closure allocations).
+3. `rt`'s owning goroutine runs `rt.Flush()`, swapping out the inbox buffer in O(1), executing all callbacks on the owning goroutine, and flushing all resulting dirty `Effect`s in the same tick.
 
 ### 3.4 Pattern 2: `Resource` Declarative Concurrent Loaders
 
-For reactive async data fetching ("track reactive params -> cancel stale in-flight request -> run background goroutine loader -> deliver result to reactive state"), use `NewResource` or `NewResourceWithOpt`.
+For reactive async data fetching ("track reactive params -> cancel stale in-flight request -> run background goroutine loader -> deliver result to `rt`'s reactive state"), use `rt.NewResource` or `rt.NewResourceWithOpt`.
 
 #### Lifecycle State Machine (`ResourceStatus`)
 
@@ -402,15 +417,15 @@ stateDiagram-v2
     Local --> Loading: upstream params changes
 ```
 
-#### Usage with Idle Opt-Out (`NewResourceWithOpt`)
+#### Usage with Idle Opt-Out (`rt.NewResourceWithOpt`)
 
 ```go
-destroyRef := signals.NewDestroyRef()
+destroyRef := rt.NewDestroyRef()
 defer destroyRef.Destroy()
 
-keyword := signals.NewSignal("")
+keyword := rt.NewSignal("")
 
-searchRes := signals.NewResourceWithOpt(
+searchRes := rt.NewResourceWithOpt(
     func() (string, bool) {
         q := strings.TrimSpace(keyword.Get())
         if q == "" {
@@ -432,48 +447,49 @@ searchRes := signals.NewResourceWithOpt(
 )
 ```
 
-#### Two Ways to Read `Resource` on the Owning Goroutine
+#### Two Ways to Read `Resource` on `rt`'s Owning Goroutine
 
 1. **Idiomatic Go Style: `Get() (T, error)` (Never panics on domain errors — Recommended)**:
    ```go
-   items, err := searchRes.Get() // Tracks reactive dependency; returns (DefaultValue, err) in ResourceError
+   items, err := searchRes.Get() // Tracks Error() + Value() reactively (honors ResourceOptions.Equal); returns (DefaultValue, err) in ResourceError
    ```
 2. **Angular-Aligned Style: `HasValue()` / `Error()` / `Value()`**:
    - `searchRes.Status()`: `ResourceStatus` (`Idle`, `Loading`, `Reloading`, `Resolved`, `Error`, `Local`)
    - `searchRes.IsLoading()`: `true` when `Loading` or `Reloading`
    - `searchRes.HasValue()`: `true` when holding a valid `Resolved` or `Local` value (`false` in `ResourceError`)
    - `searchRes.Value()`: returns current value (or `DefaultValue` while loading/idle); **panics with `*signals.ResourceValueError` (unwrappable via `errors.Is` / `errors.As`) if read while in `ResourceError`**.
-   - *Lazy Projection Footprint*: All five derived `Computed` projections (`Value`, `Status`, `IsLoading`, `Error`, `HasValue`) are initialized lazily on first access, avoiding unused allocations when only `Get()` is used.
+   - *Lazy Projection Footprint*: All five derived `Computed` projections (`Value`, `Status`, `IsLoading`, `Error`, `HasValue`) are initialized lazily on first access (`Get()` only initializes `Error` and `Value`).
 
 #### Manual `Reload()` & Optimistic Local Overrides (`Set` / `Update`)
-- `ok := searchRes.Reload()`: Re-triggers the background `loader` for the current params in `ResourceReloading` status while **retaining the previous resolved value (`HasValue() == true`)**. If the reloaded value equals the retained value (per `ResourceOptions.Equal`), `Value()`-only `Effect`s do not even re-fire! Returns `false` when `Idle`, `Loading`, `Reloading`, or when `params()` itself panicked without producing valid parameters.
-- `searchRes.Set(localItems)` / `searchRes.Update(fn)`: Cancels any in-flight load immediately and switches status to `ResourceLocal` until upstream `params` next changes.
+- `ok := searchRes.Reload()`: Re-triggers the background `loader` for the current params in `ResourceReloading` status while **retaining the previous resolved value (`HasValue() == true`)**. If the reloaded value equals the retained value (per `ResourceOptions.Equal`), `Value()`-only and `Get()`-only `Effect`s do not even re-fire! Returns `false` when `Destroyed`, `Idle`, `Loading`, `Reloading`, opted out without active params, or in `ResourceError` caused by a `params()` panic.
+- `searchRes.Set(localItems)` / `searchRes.Update(fn)`: Cancels any in-flight load immediately and switches status to `ResourceLocal` until upstream `params` next changes (`Update` panics with `*signals.ResourceValueError` if called while in `ResourceError`, whereas `Set` overwrites any state).
 
 ---
 
 ## 4. Debug Single-Goroutine Ownership Guard (`-race` / `-tags=sigdebug`)
 
-To catch accidental cross-goroutine reactive calls early during development and CI, `signals` ships with a build-tag-gated ownership guard:
+To catch accidental cross-goroutine reactive calls early during development and CI, each `*Runtime` embeds an isolated build-tag-gated ownership guard:
 
-- **Production Builds (default)**: `BindGoroutine()` and all internal guard checks compile down to empty functions that inline away completely (**`0 ns`, `0 B` overhead**).
-- **Debug / Race Builds (`-race` or `-tags=sigdebug`)**: Activates runtime goroutine ownership checks automatically!
+- **Production Builds (default)**: `rt.BindGoroutine()` and all internal guard checks compile down to empty functions and a zero-sized `runtimeDebugGuard{}` struct (**`0 ns`, `0 B` overhead**).
+- **Debug / Race Builds (`-race` or `-tags=sigdebug`)**: Activates per-`Runtime` goroutine ownership checks automatically! Separate goroutines running separate `*Runtime` instances (or a single goroutine driving multiple `*Runtime` instances) can each call `rt.BindGoroutine()` without interfering with one another. On single-threaded `GOOS=js GOARCH=wasm`, `rt.BindGoroutine()` adapts automatically to `syscall/js` per-event goroutines while preserving active-stack and `Resource` `loader` guards.
 
-### Best Practice: Call `signals.BindGoroutine()` at Loop Startup
+### Best Practice: Call `rt.BindGoroutine()` at Loop Startup
 
 ```go
-func main() {
-    // Pin the current goroutine as the sole legal owner of the reactive graph
-    signals.BindGoroutine()
-    defer signals.UnbindGoroutine()
+func runSessionLoop() {
+    rt := signals.NewRuntime()
+    // Pin the current goroutine as the sole legal owner of rt
+    rt.BindGoroutine()
+    defer rt.UnbindGoroutine()
 
-    runMainEventLoop()
+    runEventLoop(rt)
 }
 ```
 
 Any violation immediately panics with a structured `*signals.CrossGoroutineError` (inspectable via `errors.As`):
-1. **Direct reactive calls from any non-owning goroutine** (caught 100% of the time once `BindGoroutine()` is called, even when the owning goroutine is idle):
+1. **Direct reactive calls on `rt` from any non-owning goroutine** (caught 100% of the time once `rt.BindGoroutine()` is called, even when `rt`'s owning goroutine is idle):
    `signals: illegal cross-goroutine reactive access Signal.Set ("counter") from goroutine 34 (owned by goroutine 1); use Resource or ScheduleAsync`
-2. **Direct reactive reads/writes inside a `Resource` background `loader`** (caught 100% of the time under `-race` / `-tags=sigdebug` even without `BindGoroutine()`):
+2. **Direct reactive reads/writes inside a `Resource` background `loader`** (caught 100% of the time under `-race` / `-tags=sigdebug` even without `rt.BindGoroutine()`):
    `signals: illegal reactive access Signal.Get ("token") inside Resource background loader (goroutine 21); read reactive dependencies in Resource params and deliver updates via return value or ScheduleAsync`
 
 ---
@@ -484,27 +500,27 @@ Any violation immediately panics with a structured `*signals.CrossGoroutineError
 
 | Struct | Exact Size (64-bit) | Creation Heap Allocs | Architectural Notes |
 | --- | :---: | :---: | --- |
-| `producerNode` | **48 B** | — | Compact `uint16` flags + `uint8` state + `uint8` inline link counter |
+| `producerNode` | **56 B** | — | `rt *Runtime` at offset 0 + compact `uint16` flags + `uint8` state + `uint8` inline link counter |
 | `dependencyLink` | **48 B** | 0 (inline for ≤2 deps) | Intrusive node shared by forward dependency list and reverse live-subscriber list |
-| `Signal[int]` | **64 B** | **1 alloc** | Fits inside **a single 64-byte CPU cache line** |
-| `consumerNode` | **192 B** | — | `producerNode` embedded at byte offset 0 + 2-slot `inlineLinks` pool + `freeLinks` freelist |
-| `Computed[int]` | **232 B** | **1 alloc** | Lazy evaluation; zero reverse pointers while non-live |
-| `EffectRef` | **216 B** | **1 alloc** | Inlines `Watch` directly with no extra wrapper object |
-| `DestroyRef` | **32 B** | **1 alloc** | Lightweight LIFO teardown slice |
+| `Signal[int]` | **72 B** | **1 alloc** | Single heap object embedding `producerNode` + typed `T` value + `EqualFn[T]` |
+| `consumerNode` | **200 B** | — | `producerNode` embedded at byte offset 0 + 2-slot `inlineLinks` pool + `freeLinks` freelist |
+| `Computed[int]` | **240 B** | **1 alloc** | Lazy evaluation; zero reverse pointers while non-live |
+| `EffectRef` | **224 B** | **1 alloc** | Inlines `Watch` directly + static `enqueueDefaultEffect` (`0` closure allocs) |
+| `DestroyRef` | **40 B** | **1 alloc** | Bound `rt *Runtime` + lightweight LIFO teardown slice |
 | `ReadonlySignal[T]` / `ReadonlyResource[T]` | **16 B (value)** | **0 allocs** | `AsReadonly()` returns a stack-allocated interface view |
 
 ### Benchmarks (Apple M2, `darwin/arm64`, Go 1.27)
 
 | Benchmark | Time / Op | Bytes / Op | Allocs / Op |
 | --- | :---: | :---: | :---: |
-| `BenchmarkCleanComputedGet` (clean cached derived read) | **3.65 ns/op** | **0 B/op** | **0 allocs/op** |
-| `BenchmarkSignalSetAndComputedGet` (write + dirty recompute) | **30.72 ns/op** | **0 B/op** | **0 allocs/op** |
-| `BenchmarkZeroAllocVec3Pipeline` (`Vec3` struct `Signal -> Computed -> Effect` pipeline) | **77.60 ns/op** | **0 B/op** | **0 allocs/op** |
+| `BenchmarkCleanComputedGet` (clean cached derived read) | **3.57 ns/op** | **0 B/op** | **0 allocs/op** |
+| `BenchmarkSignalSetAndComputedGet` (write + dirty recompute) | **36.55 ns/op** | **0 B/op** | **0 allocs/op** |
+| `BenchmarkZeroAllocVec3Pipeline` (`Vec3` struct `Signal -> Computed -> Effect` pipeline) | **88.42 ns/op** | **0 B/op** | **0 allocs/op** |
 
 ### Tips for `0 allocs/op` Reactive Hot Paths
 
 1. **Prefer value-type structs (`Vec3`, `Rect`, fixed arrays)**: Consumers with ≤2 upstream dependencies use `consumerNode`'s embedded `inlineLinks [2]dependencyLink` with zero heap link allocations; higher-arity consumers recycle detached links via per-node `freeLinks`.
-2. **Double-buffered queue reuse**: Both `Flush()` (`effectActive` / `effectSpare`) and `ScheduleAsync` (`inboxActive` / `inboxSpare`) swap backing slices in O(1) and `clear()` references before recycling, sustaining `0 allocs/op` after initial warm-up.
+2. **Pre-bound scheduler & double-buffered queue reuse**: `NewRuntime()` pre-binds `rt.flushFn = rt.Flush` once so `SetScheduler` wakeups allocate `0` method-value closures, while both `rt.Flush()` (`effectActive` / `effectSpare`) and `rt.ScheduleAsync` (`inboxActive` / `inboxSpare`) swap backing slices in O(1) and `clear()` references before recycling.
 3. **Provide typed `EqualFn[T]` for non-comparable types**: Supplying `Equal: func(a, b MySliceState) bool { ... }` avoids interface boxing in `defaultFallbackEqual`.
 
 ---
@@ -513,7 +529,7 @@ Any violation immediately panics with a structured `*signals.CrossGoroutineError
 
 ### Q1: Why didn't mutating a slice element or pointer field in-place trigger my `Effect`?
 ```go
-list := signals.NewSignal([]int{1, 2, 3})
+list := rt.NewSignal([]int{1, 2, 3})
 s := list.Get()
 s[0] = 99
 list.Set(s) // ⚠️ s aliases the exact same backing array already stored inside list! Both old and new read [99, 2, 3], so DeepEqual sees no change!
@@ -528,21 +544,25 @@ list.Update(func(prev []int) []int {
 ```
 
 ### Q2: Why did `s.Set(s.Get() + 1)` inside an `Effect` panic with an infinite update loop?
-Calling `s.Get()` directly inside `Effect` subscribes that `Effect` to `s`, and `s.Set(...)` immediately marks the same `Effect` dirty again.
-**Solution**: Use `s.Update(func(v int) int { return v + 1 })` (whose read is untracked) or `signals.Untrack(s.Get)`.
+Calling `s.Get()` directly inside `rt.Effect` subscribes that `Effect` to `s`, and `s.Set(...)` immediately marks the same `Effect` dirty again.
+**Solution**: Use `s.Update(func(v int) int { return v + 1 })` (whose read of `s`'s current value is untracked) or `rt.Untrack(s.Get)`.
 
-### Q3: When do `ScheduleAsync(fn)` callbacks run if `SetScheduler` was not configured?
-Without `SetScheduler`, `ScheduleAsync` safely enqueues `fn` into the inbox without running `Flush()` on the background goroutine (which would violate single-goroutine ownership). The inbox drains on the owning goroutine's next explicit `signals.Flush()` call (or next synchronous `Signal.Set` / `Batch` completion). Any application using `Resource` or `ScheduleAsync` should install `SetScheduler` and drive `signals.Flush()` from its main loop.
+### Q3: When do `rt.ScheduleAsync(fn)` callbacks run if `SetScheduler` was not configured?
+Without a custom scheduler, `rt.ScheduleAsync` safely enqueues `fn` into `rt`'s inbox without running `rt.Flush()` on the background goroutine (which would violate single-goroutine ownership). The inbox drains on `rt`'s owning goroutine's next explicit `rt.Flush()` call (or next synchronous `Signal.Set` / `rt.Batch` completion). Any application using `Resource` or `ScheduleAsync` should configure `RuntimeOptions.Scheduler` / `rt.SetScheduler` and drive `rt.Flush()` from its main loop.
 
-### Q4: How do I integrate `signals` with the browser event loop under WebAssembly (`GOOS=js GOARCH=wasm`)?
-Hook `SetScheduler` into `queueMicrotask` or `requestAnimationFrame`:
+### Q4: How do I integrate `*signals.Runtime` with the browser event loop under WebAssembly (`GOOS=js GOARCH=wasm`)?
+Hook `RuntimeOptions.Scheduler` or `rt.SetScheduler` into `queueMicrotask` or `requestAnimationFrame`:
 ```go
+rt := signals.NewRuntime()
 flushJS := js.FuncOf(func(_ js.Value, _ []js.Value) any {
-    signals.Flush()
+    rt.Flush()
     return nil
 })
-signals.SetScheduler(func(_ func()) {
+rt.SetScheduler(func(_ func()) {
     js.Global().Call("queueMicrotask", flushJS)
 })
 ```
 All signal mutations within the same DOM event or async callback will automatically coalesce into a single microtask DOM update.
+
+### Q5: Why is `*signals.Runtime` mandatory instead of providing package-level global functions?
+Package-level reactive globals (`activeConsumer`, `executingWatch`, global `Flush` queue, global `BindGoroutine` owner) implicitly bind an entire Go process to a single goroutine — breaking `t.Parallel()` tests, multi-window/multi-session servers, SSR workers, and actor systems. Requiring an explicit `rt := signals.NewRuntime()` guarantees **complete isolation with zero locks** while keeping every primitive's API uniform (`rt.NewSignal`, `rt.NewComputed`, `rt.Effect`, `rt.OnCleanup`, `rt.Flush`).

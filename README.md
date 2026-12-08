@@ -2,7 +2,7 @@
 
 **English** | [简体中文](./README.zh-CN.md)
 
-Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals for Go 1.27+ (1:1 aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`).
+Zero-dependency, zero-allocation, per-`Runtime` single-goroutine push-pull reactive signals for Go 1.27+ (aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`, with **zero mutable package-level globals**).
 
 📖 **Documentation**:
 - **[Developer Guide & Architecture Manual (`docs/guide.md`)](./docs/guide.md)** — In-depth architecture, full API reference, concurrency contract, memory layout, and FAQ
@@ -11,15 +11,15 @@ Zero-dependency, zero-allocation, single-goroutine push-pull reactive signals fo
 
 ## Highlights
 
-- **Pure Single-Goroutine & Lock-Free Graph**: Zero `Owner` trees, zero `Runtime` singletons, zero `goid` lookups, and zero mutexes on reactive reads, writes, derivations, or effect flushes.
-- **Glitch-Free Two-Phase Push-Pull**: Eager dirty-flag propagation paired with lazy versioned (`version` + `graphEpoch`) polling guarantees diamond-consistent derived values without redundant recomputations.
+- **Explicit `*Runtime` Isolation & Zero Globals**: Every reactive graph lives inside an explicit `rt := signals.NewRuntime()`. Separate `Runtime` instances share **zero** mutable global state and run concurrently across separate goroutines (`t.Parallel()`, multi-session TUIs, SSR workers, actors) with zero lock contention, while each `Runtime` is 100% lock-free on its owning goroutine.
+- **Glitch-Free Two-Phase Push-Pull**: Eager dirty-flag propagation paired with lazy versioned (`version` + `rt.graphEpoch`) polling guarantees diamond-consistent derived values without redundant recomputations.
 - **Automatic Non-Live GC**: `Computed` and `LinkedSignal` nodes only attach reverse subscriber links while actively observed by a live `Watch` / `Effect`; unreferenced derived signals are garbage-collected automatically with no `Destroy()` required.
-- **Cache-Line Compact & Zero Steady-State Allocations**:
-  - `Signal[int]`: **64 B** (1 cache line, 1 heap allocation)
-  - `Computed[int]`: **232 B** (1 heap allocation)
-  - `EffectRef`: **216 B** (1 heap allocation)
-  - Steady-state `Signal.Set`, `Computed.Get`, `LinkedSignal` resets, `AsReadonly()`, and `Flush()`: **`0 B/op, 0 allocs/op`**
-- **Concurrent Background I/O via `Resource` & `ScheduleAsync`**: Offload async work to background goroutines with automatic `context.Context` cancellation and single-mutex double-buffered delivery back to the owning goroutine's `Flush()`.
+- **Compact Footprint & Zero Steady-State Allocations**:
+  - `Signal[int]`: **72 B** (1 heap allocation)
+  - `Computed[int]`: **240 B** (1 heap allocation)
+  - `EffectRef`: **224 B** (1 heap allocation)
+  - Steady-state `Signal.Set`, `Computed.Get`, `LinkedSignal` resets, `AsReadonly()`, `SetScheduler` wakeups, and `rt.Flush()`: **`0 B/op, 0 allocs/op`**
+- **Concurrent Background I/O via `rt.NewResource` & `rt.ScheduleAsync`**: Offload async work to background goroutines with automatic `context.Context` cancellation and per-Runtime single-mutex double-buffered delivery back to the owning goroutine's `rt.Flush()`.
 - **WebAssembly Ready**: Builds cleanly on native platforms and `GOOS=js GOARCH=wasm`.
 
 ## Installation
@@ -40,26 +40,28 @@ import (
 )
 
 func main() {
-	// Optional: pin strict single-goroutine ownership checks under -race or -tags=sigdebug (no-op in release builds).
-	signals.BindGoroutine()
+	rt := signals.NewRuntime()
+	// Optional: pin strict single-goroutine ownership checks on rt under -race or -tags=sigdebug (no-op in release builds).
+	rt.BindGoroutine()
+	defer rt.UnbindGoroutine()
 
-	count := signals.NewSignal(1)
-	double := signals.NewComputed(func() int {
+	count := rt.NewSignal(1)
+	double := rt.NewComputed(func() int {
 		return count.Get() * 2
 	})
 
-	destroyRef := signals.NewDestroyRef()
+	destroyRef := rt.NewDestroyRef()
 	defer destroyRef.Destroy()
 
-	signals.Effect(func() {
+	rt.Effect(func() {
 		v := double.Get()
 		fmt.Println("double =", v)
-		signals.OnCleanup(func() {
+		rt.OnCleanup(func() {
 			// Runs untracked before next effect execution or on Destroy().
 		})
 	}, signals.EffectOptions{DestroyRef: destroyRef})
 
-	signals.Batch(func() {
+	rt.Batch(func() {
 		count.Set(2)
 		count.Update(func(c int) int { return c + 3 })
 	})
@@ -69,42 +71,48 @@ func main() {
 }
 ```
 
-## Core API
+## Core API (`*signals.Runtime`)
 
-| Primitive | Description |
+| Method / Function | Description |
 | --- | --- |
-| `NewSignal(initial, opts...)` | Writable reactive value (`Get()`, `Set(v)`, `Update(fn)`, `AsReadonly()`). |
-| `NewComputed(fn, opts...)` | Strictly read-only, lazily memoized derivation (`Get()`). Panics on internal signal writes. |
-| `NewLinkedSignal(fn, opts...)` | Writable derived signal that resets automatically when upstream dependencies change. |
-| `NewLinkedSignalWithPrev(src, fn, opts...)` | Writable derived signal receiving previous `{Source, Value}` state across upstream resets. |
-| `Effect(fn, opts...)` / `OnCleanup(fn)` | Reactive side-effect returning `*EffectRef` (`Destroy()`), with per-run `OnCleanup` and `*DestroyRef` grouping. |
-| `CreateWatch(fn, schedule, allowWrites)` | Low-level watcher primitive (`Notify()`, `Run()`, `Cleanup()`, `Destroy()`). |
-| `Untrack(fn)` / `UntrackDo(fn)` | Execute reads without recording dependencies on the active consumer. |
-| `Batch(fn)` / `Flush()` | Coalesce multiple writes and drain pending async deliveries + dirty effects in FIFO waves. |
-| `SetScheduler(onSchedule)` | Hook `Flush()` into an external UI, WASM, or game frame loop (`onSchedule(Flush)`). |
-| `ScheduleAsync(fn)` | Thread-safe inbox to post mutations from background goroutines to run during the next `Flush()`. |
-| `NewResource` / `NewResourceWithOpt` | Reactive async loader running in a background goroutine with automatic `context.Context` cancellation. |
+| `signals.NewRuntime(opts...)` | Creates an isolated single-goroutine reactive `*Runtime` (optional initial `Scheduler`). |
+| `rt.NewSignal(initial, opts...)` | Writable reactive value (`Get()`, `Set(v)`, `Update(fn)`, `AsReadonly()`). |
+| `rt.NewComputed(fn, opts...)` | Strictly read-only, lazily memoized derivation (`Get()`). Panics on internal signal writes. |
+| `rt.NewLinkedSignal(fn, opts...)` | Writable derived signal that resets automatically when upstream dependencies change. |
+| `rt.NewLinkedSignalWithPrev(src, fn, opts...)` | Writable derived signal receiving previous `{Source, Value}` state across upstream resets. |
+| `rt.Effect(fn, opts...)` / `rt.OnCleanup(fn)` | Reactive side-effect returning `*EffectRef` (`Destroy()`), with per-run `rt.OnCleanup` and `*DestroyRef` grouping. |
+| `rt.CreateWatch(fn, schedule, allowWrites)` | Low-level watcher primitive (`Notify()`, `Run()`, `Cleanup()`, `Destroy()`). |
+| `rt.NewDestroyRef()` | Teardown collector (`OnDestroy(fn)`, `Destroy()`) bound to `rt`. |
+| `rt.Untrack(fn)` / `rt.UntrackDo(fn)` | Execute reads without recording dependencies on `rt`'s active consumer. |
+| `rt.Batch(fn)` / `rt.Flush()` | Coalesce multiple writes and drain pending async deliveries + dirty effects in FIFO waves. |
+| `rt.SetScheduler(onSchedule)` | Hook `rt.Flush()` into an external UI, WASM, or game frame loop (`onSchedule(rt.Flush)`). |
+| `rt.ScheduleAsync(fn)` | Thread-safe inbox to post mutations from background goroutines to run during the next `rt.Flush()`. |
+| `rt.NewResource` / `rt.NewResourceWithOpt` | Reactive async loader running in a background goroutine with automatic `context.Context` cancellation. |
 
 ## Concurrency & Event-Loop Integration
 
-`signals` follows a strict **single-goroutine ownership contract**:
+Each `*signals.Runtime` follows a strict **single-goroutine ownership contract** (while multiple independent `*signals.Runtime` instances can run in parallel on separate goroutines):
 
-1. **Never** call `Get()`, `Set()`, `Update()`, `Effect()`, or `Flush()` directly from another goroutine.
-2. **Reading in background goroutines**: read plain Go values on the owning goroutine first (or inside a `Resource` `params` function) and pass those plain values into the worker goroutine.
-3. **Writing from background goroutines**: use `NewResource` or enqueue a callback via `signals.ScheduleAsync(func() { sig.Set(val) })`, which executes safely on the owning goroutine when `signals.Flush()` runs.
+1. **Never** call `Get()`, `Set()`, `Update()`, `rt.Effect()`, or `rt.Flush()` on a `Runtime` directly from another goroutine.
+2. **Reading in background goroutines**: read plain Go values on `rt`'s owning goroutine first (or inside a `Resource` `params` function) and pass those plain values into the worker goroutine.
+3. **Writing from background goroutines**: use `rt.NewResource` or enqueue a callback via `rt.ScheduleAsync(func() { sig.Set(val) })`, which executes safely on the owning goroutine when `rt.Flush()` runs.
 
 ```go
 wake := make(chan struct{}, 1)
-signals.SetScheduler(func(_ func()) {
-	select {
-	case wake <- struct{}{}:
-	default:
-	}
+rt := signals.NewRuntime(signals.RuntimeOptions{
+	Scheduler: func(_ func()) {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	},
 })
+rt.BindGoroutine()
+defer rt.UnbindGoroutine()
 
-userID := signals.NewSignal(42)
-profile := signals.NewResource(
-	userID.Get, // Tracked synchronously on the owning goroutine
+userID := rt.NewSignal(42)
+profile := rt.NewResource(
+	userID.Get, // Tracked synchronously on rt's owning goroutine
 	func(ctx context.Context, id int) (string, error) {
 		// Runs concurrently in a background goroutine; ctx cancels automatically if userID changes!
 		return fetchUserProfile(ctx, id)
@@ -117,7 +125,7 @@ defer profile.Destroy()
 for {
 	select {
 	case <-wake:
-		signals.Flush()
+		rt.Flush()
 	case <-quit:
 		return
 	}
@@ -126,4 +134,4 @@ for {
 
 ## Debug Ownership Guard (`-race` / `-tags=sigdebug`)
 
-When built with `-race` or `-tags=sigdebug`, calling `signals.BindGoroutine()` on your main loop goroutine enables strict ownership verification: any accidental direct signal read/write from a `Resource` loader or background goroutine immediately panics with `*signals.CrossGoroutineError`. In standard production builds, all guard hooks compile down to empty inlined no-ops (`0 ns`, `0 B`).
+When built with `-race` or `-tags=sigdebug`, calling `rt.BindGoroutine()` on a `Runtime`'s owning loop goroutine enables strict per-`Runtime` ownership verification: any accidental direct signal read/write from a `Resource` loader or non-owning goroutine immediately panics with `*signals.CrossGoroutineError`. In standard production builds, all guard hooks compile down to empty inlined no-ops (`0 ns`, `0 B`).

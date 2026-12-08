@@ -12,10 +12,11 @@ import (
 // Ported from Angular packages/core/test/signals/computed_spec.ts
 func TestComputed(t *testing.T) {
 	t.Run("should create computed and cache until dependency changes", func(t *testing.T) {
-		counter := NewSignal(0)
+		rt := NewRuntime()
+		counter := rt.NewSignal(0)
 
 		computedRunCount := 0
-		double := NewComputed(func() string {
+		double := rt.NewComputed(func() string {
 			computedRunCount++
 			return fmt.Sprintf("%d:%d", counter.Get()*2, computedRunCount)
 		})
@@ -32,9 +33,10 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should be purely lazy and not evaluate until first Get", func(t *testing.T) {
-		counter := NewSignal(0)
+		rt := NewRuntime()
+		counter := rt.NewSignal(0)
 		runs := 0
-		double := NewComputed(func() int {
+		double := rt.NewComputed(func() int {
 			runs++
 			return counter.Get() * 2
 		})
@@ -47,8 +49,9 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should not re-compute if there are no dependencies", func(t *testing.T) {
+		rt := NewRuntime()
 		tick := 0
-		c := NewComputed(func() int {
+		c := rt.NewComputed(func() int {
 			tick++
 			return tick
 		})
@@ -58,10 +61,11 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should not re-compute if dependency is a primitive signal and value did not change", func(t *testing.T) {
-		counter := NewSignal(0)
+		rt := NewRuntime()
+		counter := rt.NewSignal(0)
 
 		computedRunCount := 0
-		double := NewComputed(func() string {
+		double := rt.NewComputed(func() string {
 			computedRunCount++
 			return fmt.Sprintf("%d:%d", counter.Get()*2, computedRunCount)
 		})
@@ -73,15 +77,16 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should chain computed", func(t *testing.T) {
-		name := NewSignal("abc")
-		reverse := NewComputed(func() string {
+		rt := NewRuntime()
+		name := rt.NewSignal("abc")
+		reverse := rt.NewComputed(func() string {
 			runes := []rune(name.Get())
 			for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
 				runes[i], runes[j] = runes[j], runes[i]
 			}
 			return string(runes)
 		})
-		upper := NewComputed(func() string {
+		upper := rt.NewComputed(func() string {
 			return strings.ToUpper(reverse.Get())
 		})
 
@@ -92,16 +97,17 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should evaluate computed only when subscribing computed is evaluated", func(t *testing.T) {
-		name := NewSignal("john")
-		age := NewSignal(0)
-		show := NewSignal(true)
+		rt := NewRuntime()
+		name := rt.NewSignal("john")
+		age := rt.NewSignal(0)
+		show := rt.NewSignal(true)
 
 		computeCount := 0
-		displayName := NewComputed(func() string {
+		displayName := rt.NewComputed(func() string {
 			computeCount++
 			return fmt.Sprintf("%s:%d", name.Get(), computeCount)
 		})
-		label := NewComputed(func() string {
+		label := rt.NewComputed(func() string {
 			if show.Get() {
 				return fmt.Sprintf("%s aged %d", displayName.Get(), age.Get())
 			}
@@ -129,8 +135,9 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should detect simple computation cycles", func(t *testing.T) {
+		rt := NewRuntime()
 		var a *Computed[int]
-		a = NewComputed(func() int { return a.Get() })
+		a = rt.NewComputed(func() int { return a.Get() })
 
 		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() {
 			_ = a.Get()
@@ -138,11 +145,12 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should detect deep computation cycles", func(t *testing.T) {
+		rt := NewRuntime()
 		var a, b, c, d *Computed[int]
-		a = NewComputed(func() int { return b.Get() })
-		b = NewComputed(func() int { return c.Get() })
-		c = NewComputed(func() int { return d.Get() })
-		d = NewComputed(func() int { return a.Get() })
+		a = rt.NewComputed(func() int { return b.Get() })
+		b = rt.NewComputed(func() int { return c.Get() })
+		c = rt.NewComputed(func() int { return d.Get() })
+		d = rt.NewComputed(func() int { return a.Get() })
 
 		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() {
 			_ = a.Get()
@@ -150,16 +158,17 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should not allow a computed signal to become dirty while an upstream computation is running", func(t *testing.T) {
-		s := NewSignal(0)
+		rt := NewRuntime()
+		s := rt.NewSignal(0)
 		var c *Computed[string]
-		d := NewComputed(func() int {
+		d := rt.NewComputed(func() int {
 			val := s.Get()
 			if val > 0 {
 				s.Set(10)
 			}
 			return val
 		})
-		c = NewComputed(func() string {
+		c = rt.NewComputed(func() string {
 			if d.Get() > 0 {
 				return "nonzero"
 			}
@@ -174,14 +183,15 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should allow signal creation within computed, but disallow writes to signals", func(t *testing.T) {
-		create := NewComputed(func() int {
-			local := NewSignal(1)
+		rt := NewRuntime()
+		create := rt.NewComputed(func() int {
+			local := rt.NewSignal(1)
 			return local.Get()
 		})
 		assert.Equal(t, 1, create.Get())
 
-		source := NewSignal(0)
-		illegalWrite := NewComputed(func() int {
+		source := rt.NewSignal(0)
+		illegalWrite := rt.NewComputed(func() int {
 			source.Set(1)
 			return 42
 		})
@@ -190,7 +200,7 @@ func TestComputed(t *testing.T) {
 		})
 		assert.Equal(t, 0, source.Get())
 
-		illegalUpdate := NewComputed(func() int {
+		illegalUpdate := rt.NewComputed(func() int {
 			source.Update(func(v int) int { return v + 1 })
 			return 42
 		})
@@ -201,17 +211,18 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should not mark dirty computed signals that are dirty already", func(t *testing.T) {
+		rt := NewRuntime()
 		scheduleCount := 0
-		prev := SetScheduler(func(_ func()) {
+		prev := rt.SetScheduler(func(_ func()) {
 			scheduleCount++
 		})
-		defer SetScheduler(prev)
+		defer rt.SetScheduler(prev)
 
-		source := NewSignal("a")
-		derived := NewComputed(func() string { return strings.ToUpper(source.Get()) })
+		source := rt.NewSignal("a")
+		derived := rt.NewComputed(func() string { return strings.ToUpper(source.Get()) })
 
 		var log string
-		w := CreateWatch(
+		w := rt.CreateWatch(
 			func() { log += derived.Get() },
 			func(_ *Watch) { scheduleCount++ },
 			false,
@@ -236,16 +247,17 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should accept custom equality function and preserve old value when considered equal", func(t *testing.T) {
-		counter := NewSignal(0)
+		rt := NewRuntime()
+		counter := rt.NewSignal(0)
 		isApproximateEqual := func(a, b int) bool {
 			return math.Abs(float64(a-b)) <= 1
 		}
 
-		lessPrecise := NewComputed(func() int { return counter.Get() }, SignalOptions[int]{
+		lessPrecise := rt.NewComputed(func() int { return counter.Get() }, SignalOptions[int]{
 			Equal: isApproximateEqual,
 		})
 		derivedRuns := 0
-		derived := NewComputed(func() string {
+		derived := rt.NewComputed(func() string {
 			derivedRuns++
 			return fmt.Sprintf("%d:%d", lessPrecise.Get(), derivedRuns)
 		})
@@ -266,20 +278,22 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should format String() with DebugName", func(t *testing.T) {
-		s := NewSignal(1)
-		d1 := NewComputed(func() int { return s.Get() * 2 })
+		rt := NewRuntime()
+		s := rt.NewSignal(1)
+		d1 := rt.NewComputed(func() int { return s.Get() * 2 })
 		assert.Equal(t, "[Computed: 2]", d1.String())
 
-		d2 := NewComputed(func() int { return s.Get() * 2 }, SignalOptions[int]{DebugName: "double"})
+		d2 := rt.NewComputed(func() int { return s.Get() * 2 }, SignalOptions[int]{DebugName: "double"})
 		assert.Equal(t, "double", d2.debugName)
 		assert.Equal(t, "[Computed (double): 2]", d2.String())
 	})
 
 	t.Run("should cache exceptions thrown during computed evaluation until dependency changes", func(t *testing.T) {
-		toggle := NewSignal(false)
-		val := NewSignal("KO")
+		rt := NewRuntime()
+		toggle := rt.NewSignal(false)
+		val := rt.NewSignal("KO")
 		runs := 0
-		c := NewComputed(func() string {
+		c := rt.NewComputed(func() string {
 			runs++
 			if !toggle.Get() {
 				panic(val.Get())
@@ -304,14 +318,15 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should update dependencies of computed when dependencies throw", func(t *testing.T) {
-		ok := NewSignal(false)
-		dep := NewComputed(func() string {
+		rt := NewRuntime()
+		ok := rt.NewSignal(false)
+		dep := rt.NewComputed(func() string {
 			if !ok.Get() {
 				panic("KO")
 			}
 			return "OK"
 		})
-		c := NewComputed(func() string { return dep.Get() })
+		c := rt.NewComputed(func() string { return dep.Get() })
 
 		assert.PanicsWithValue(t, "KO", func() { _ = c.Get() })
 
@@ -323,11 +338,12 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should not track dependencies read inside Equal function", func(t *testing.T) {
-		value := NewSignal(1)
-		equalEpsilon := NewSignal(1)
+		rt := NewRuntime()
+		value := rt.NewSignal(1)
+		equalEpsilon := rt.NewSignal(1)
 
 		symbolRuns := 0
-		symbol := NewComputed(func() int {
+		symbol := rt.NewComputed(func() int {
 			symbolRuns++
 			return value.Get()
 		}, SignalOptions[int]{
@@ -337,7 +353,7 @@ func TestComputed(t *testing.T) {
 		})
 
 		downstreamRuns := 0
-		downstream := NewComputed(func() int {
+		downstream := rt.NewComputed(func() int {
 			downstreamRuns++
 			return symbol.Get()
 		})
@@ -363,9 +379,10 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should cache error thrown by Equal and recover when upstream changes", func(t *testing.T) {
+		rt := NewRuntime()
 		shouldThrow := true
-		source := NewSignal(0)
-		Flip := NewComputed(func() int { return source.Get() }, SignalOptions[int]{
+		source := rt.NewSignal(0)
+		Flip := rt.NewComputed(func() int { return source.Get() }, SignalOptions[int]{
 			Equal: func(_, _ int) bool {
 				if shouldThrow {
 					panic("equal error")
@@ -386,12 +403,13 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("should bump version on consecutive panics so recovering downstream Computed and Effect observe new error", func(t *testing.T) {
-		code := NewSignal(1)
-		failing := NewComputed(func() int {
+		rt := NewRuntime()
+		code := rt.NewSignal(1)
+		failing := rt.NewComputed(func() int {
 			panic(fmt.Sprintf("err-%d", code.Get()))
 		})
 
-		recoverComp := NewComputed(func() (msg string) {
+		recoverComp := rt.NewComputed(func() (msg string) {
 			defer func() {
 				if rec := recover(); rec != nil {
 					msg = fmt.Sprint(rec)
@@ -402,7 +420,7 @@ func TestComputed(t *testing.T) {
 		})
 
 		var effectSeen []string
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			defer func() {
 				if rec := recover(); rec != nil {
 					effectSeen = append(effectSeen, fmt.Sprint(rec))
@@ -421,16 +439,17 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("recovers cleanly when a conditional 2-node cycle is broken by an upstream signal", func(t *testing.T) {
+		rt := NewRuntime()
 		// 1. Cycle from initial UNSET state recovers both a and b.
-		cyclic := NewSignal(true)
+		cyclic := rt.NewSignal(true)
 		var a, b *Computed[int]
-		a = NewComputed(func() int {
+		a = rt.NewComputed(func() int {
 			if cyclic.Get() {
 				return b.Get()
 			}
 			return 1
 		})
-		b = NewComputed(func() int {
+		b = rt.NewComputed(func() int {
 			return a.Get() + 1
 		})
 
@@ -446,7 +465,7 @@ func TestComputed(t *testing.T) {
 		//    - keep panicking on repeated reads while cyclic (never silently returning stale 1/2),
 		//    - track recovering downstream Computed dependencies,
 		//    - and push-notify Live Effects without dirty-firewall wedging once broken!
-		recoveringDownstream := NewComputed(func() (res int) {
+		recoveringDownstream := rt.NewComputed(func() (res int) {
 			defer func() {
 				if recover() != nil {
 					res = -999
@@ -457,7 +476,7 @@ func TestComputed(t *testing.T) {
 		assert.Equal(t, 10, recoveringDownstream.Get())
 
 		var liveObserved []string
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			defer func() {
 				if rec := recover(); rec != nil {
 					liveObserved = append(liveObserved, fmt.Sprint(rec))
@@ -488,21 +507,22 @@ func TestComputed(t *testing.T) {
 	})
 
 	t.Run("restores node state cleanly if CrossGoroutineError escapes recomputeValue", func(t *testing.T) {
-		failCross := NewSignal(false)
-		valSig := NewSignal(42)
-		comp := NewComputed(func() int {
+		rt := NewRuntime()
+		failCross := rt.NewSignal(false)
+		valSig := rt.NewSignal(42)
+		comp := rt.NewComputed(func() int {
 			if failCross.Get() {
 				panic(&CrossGoroutineError{Op: "Signal.Get", OwnerGID: 1, CurrentGID: 2})
 			}
 			return valSig.Get()
 		})
-		linked := NewLinkedSignal(func() int {
+		linked := rt.NewLinkedSignal(func() int {
 			if failCross.Get() {
 				panic(&CrossGoroutineError{Op: "Signal.Get", OwnerGID: 1, CurrentGID: 2})
 			}
 			return valSig.Get() + 100
 		})
-		mid := NewComputed(func() int { return comp.Get() + 1 })
+		mid := rt.NewComputed(func() int { return comp.Get() + 1 })
 
 		// Populate stateValue first so oldState == stateValue is exercised too!
 		assert.Equal(t, 42, comp.Get())
@@ -510,7 +530,7 @@ func TestComputed(t *testing.T) {
 		assert.Equal(t, 142, linked.Get())
 
 		var liveSeen []int
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			defer func() { _ = recover() }()
 			liveSeen = append(liveSeen, mid.Get())
 		})

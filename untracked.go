@@ -1,24 +1,26 @@
 package signals
 
-// Untrack executes fn without tracking reactive dependencies and returns its result
+// Untrack executes fn without tracking reactive dependencies on this Runtime and returns its result
 // (aligned with Angular's untracked.ts).
-func Untrack[T any](fn func() T) T {
+func (rt *Runtime) Untrack[T any](fn func() T) T {
+	rt.mustNotBeNil()
 	if fn == nil {
 		panic("signals: Untrack fn cannot be nil")
 	}
-	checkGoroutine("Untrack", "")
-	prev := setActiveConsumer(nil)
-	defer setActiveConsumer(prev)
+	rt.checkGoroutine("Runtime.Untrack", "")
+	prev := rt.setActiveConsumer(nil)
+	defer rt.setActiveConsumer(prev)
 	return fn()
 }
 
-// UntrackDo executes a void callback fn without tracking reactive dependencies.
-func UntrackDo(fn func()) {
+// UntrackDo executes a void callback fn without tracking reactive dependencies on this Runtime.
+func (rt *Runtime) UntrackDo(fn func()) {
+	rt.mustNotBeNil()
 	if fn == nil {
 		panic("signals: UntrackDo fn cannot be nil")
 	}
-	checkGoroutine("UntrackDo", "")
-	prev := setActiveConsumer(nil)
-	defer setActiveConsumer(prev)
+	rt.checkGoroutine("Runtime.UntrackDo", "")
+	prev := rt.setActiveConsumer(nil)
+	defer rt.setActiveConsumer(prev)
 	fn()
 }

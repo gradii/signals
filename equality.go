@@ -10,8 +10,8 @@ type EqualFn[T any] func(a, b T) bool
 
 func evalNodeEqual[T any](p *producerNode, eq EqualFn[T], a, b T) bool {
 	if eq != nil {
-		prevConsumer, prevWatch := pauseReactiveContext()
-		defer resumeReactiveContext(prevConsumer, prevWatch)
+		prevConsumer, prevWatch := p.rt.pauseReactiveContext()
+		defer p.rt.resumeReactiveContext(prevConsumer, prevWatch)
 		return eq(a, b)
 	}
 	if p.hasFlag(flagComparable) {

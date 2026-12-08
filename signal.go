@@ -28,20 +28,21 @@ func (r ReadonlySignal[T]) String() string {
 	return r.reader.String()
 }
 
-// Signal is a single-goroutine writable reactive value (64 bytes for int: 1 cache line, 1 heap allocation).
+// Signal is a single-goroutine writable reactive value bound to a Runtime (72 bytes for int, 1 heap allocation).
 type Signal[T any] struct {
 	producerNode
 	value T
 	equal EqualFn[T]
 }
 
-// NewSignal creates a writable Signal initialized to initial.
-func NewSignal[T any](initial T, options ...SignalOptions[T]) *Signal[T] {
+// NewSignal creates a writable Signal bound to rt and initialized to initial.
+func (rt *Runtime) NewSignal[T any](initial T, options ...SignalOptions[T]) *Signal[T] {
+	rt.mustNotBeNil()
 	var opts SignalOptions[T]
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	checkGoroutine("NewSignal", opts.DebugName)
+	rt.checkGoroutine("Runtime.NewSignal", opts.DebugName)
 
 	flags := flagNone
 	if opts.Equal == nil && isStrictlyComparableType[T]() {
@@ -51,23 +52,24 @@ func NewSignal[T any](initial T, options ...SignalOptions[T]) *Signal[T] {
 		value: initial,
 		equal: opts.Equal,
 	}
-	s.initProducer(opts.DebugName, flags)
+	s.initProducer(rt, opts.DebugName, flags)
 	return s
 }
 
-// Get returns the current value of the signal and records a dependency if read inside a reactive consumer.
+// Get returns the current value of the signal and records a dependency if read inside a reactive consumer on the same Runtime.
 func (s *Signal[T]) Get() T {
-	checkGoroutine("Signal.Get", s.debugName)
+	s.rt.checkGoroutine("Signal.Get", s.debugName)
 	producerAccessed(&s.producerNode)
 	return s.value
 }
 
 // Set updates the signal value and notifies live dependents if the new value differs according to Equal.
 func (s *Signal[T]) Set(newValue T) {
-	enterGoroutine("Signal.Set", s.debugName)
-	defer leaveGoroutine()
+	rt := s.rt
+	rt.enterGoroutine("Signal.Set", s.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	if evalNodeEqual(&s.producerNode, s.equal, s.value, newValue) {
 		return
@@ -75,34 +77,36 @@ func (s *Signal[T]) Set(newValue T) {
 
 	s.value = newValue
 	s.version++
-	producerIncrementEpoch()
+	rt.producerIncrementEpoch()
 	producerNotifyConsumers(&s.producerNode)
-	flushIfUnscheduled()
+	rt.flushIfUnscheduled()
 }
 
-// Update computes and sets a new value from the current value without tracking the read.
+// Update computes and sets a new value from the current value without tracking the self-read.
 func (s *Signal[T]) Update(updater func(current T) T) {
 	if updater == nil {
 		panic("signals: Signal.Update updater cannot be nil")
 	}
-	enterGoroutine("Signal.Update", s.debugName)
-	defer leaveGoroutine()
+	rt := s.rt
+	rt.enterGoroutine("Signal.Update", s.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	s.Set(updater(s.value))
 }
 
 // AsReadonly returns a zero-allocation read-only view of this Signal.
 func (s *Signal[T]) AsReadonly() ReadonlySignal[T] {
-	checkGoroutine("Signal.AsReadonly", s.debugName)
+	s.rt.checkGoroutine("Signal.AsReadonly", s.debugName)
 	return ReadonlySignal[T]{reader: s}
 }
 
 // String formats the current signal value and optional DebugName.
 func (s *Signal[T]) String() string {
-	checkGoroutine("Signal.String", s.debugName)
-	if inNotificationPhase {
+	rt := s.rt
+	rt.checkGoroutine("Signal.String", s.debugName)
+	if rt.inNotificationPhase {
 		panic("signals: cannot read signals during notification phase")
 	}
 	if s.debugName != "" {

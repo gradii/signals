@@ -2,7 +2,7 @@ package signals
 
 import "fmt"
 
-// LinkedPrevious holds the previous source and derived value passed to NewLinkedSignalWithPrev.
+// LinkedPrevious holds the previous source and derived value passed to [Runtime.NewLinkedSignalWithPrev].
 // The *LinkedPrevious pointer passed to computation is borrowed for the duration of that call;
 // dereference and copy (*prev) if retaining it across calls.
 type LinkedPrevious[S, D any] struct {
@@ -23,16 +23,18 @@ type linkedHandle[D any] interface {
 	signalReader[D]
 	Set(D)
 	Update(func(D) D)
+	AsReadonly() ReadonlySignal[D]
 }
 
-// LinkedSignal is a writable derived signal whose value automatically resets whenever its upstream
-// dependencies change while allowing manual Set/Update overrides in between.
+// LinkedSignal is a writable derived signal bound to a Runtime whose value automatically resets
+// whenever its upstream dependencies change while allowing manual Set/Update overrides in between.
 type LinkedSignal[T any] struct {
 	h linkedHandle[T]
 }
 
-// NewLinkedSignal creates a writable derived signal from computation.
-func NewLinkedSignal[T any](computation func() T, options ...LinkedSignalOptions[T]) *LinkedSignal[T] {
+// NewLinkedSignal creates a writable derived signal bound to rt from computation.
+func (rt *Runtime) NewLinkedSignal[T any](computation func() T, options ...LinkedSignalOptions[T]) *LinkedSignal[T] {
+	rt.mustNotBeNil()
 	if computation == nil {
 		panic("signals: NewLinkedSignal computation cannot be nil")
 	}
@@ -40,9 +42,10 @@ func NewLinkedSignal[T any](computation func() T, options ...LinkedSignalOptions
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	checkGoroutine("NewLinkedSignal", opts.DebugName)
+	rt.checkGoroutine("Runtime.NewLinkedSignal", opts.DebugName)
 
 	node := newLinkedSignalNode[T, T](
+		rt,
 		computation,
 		nil,
 		nil,
@@ -53,13 +56,14 @@ func NewLinkedSignal[T any](computation func() T, options ...LinkedSignalOptions
 	return &LinkedSignal[T]{h: node}
 }
 
-// NewLinkedSignalWithPrev creates a writable derived signal from an explicit source function and
-// a computation function that receives both the new source value and the previous {Source, Value} pair.
-func NewLinkedSignalWithPrev[S, D any](
+// NewLinkedSignalWithPrev creates a writable derived signal bound to rt from an explicit source function
+// and a computation function that receives both the new source value and the previous {Source, Value} pair.
+func (rt *Runtime) NewLinkedSignalWithPrev[S, D any](
 	source func() S,
 	computation func(src S, prev *LinkedPrevious[S, D]) D,
 	options ...LinkedSignalOptions[D],
 ) *LinkedSignal[D] {
+	rt.mustNotBeNil()
 	if source == nil || computation == nil {
 		panic("signals: NewLinkedSignalWithPrev source and computation cannot be nil")
 	}
@@ -67,9 +71,10 @@ func NewLinkedSignalWithPrev[S, D any](
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	checkGoroutine("NewLinkedSignalWithPrev", opts.DebugName)
+	rt.checkGoroutine("Runtime.NewLinkedSignalWithPrev", opts.DebugName)
 
 	node := newLinkedSignalNode[S, D](
+		rt,
 		nil,
 		source,
 		computation,
@@ -90,15 +95,14 @@ func (l *LinkedSignal[T]) Set(value T) {
 	l.h.Set(value)
 }
 
-// Update pulls the latest value without tracking and writes back the updated value.
+// Update pulls the latest value without tracking the self-read and writes back the updated value.
 func (l *LinkedSignal[T]) Update(updater func(current T) T) {
 	l.h.Update(updater)
 }
 
 // AsReadonly returns a zero-allocation read-only projection of this LinkedSignal.
 func (l *LinkedSignal[T]) AsReadonly() ReadonlySignal[T] {
-	checkGoroutine("LinkedSignal.AsReadonly", "")
-	return ReadonlySignal[T]{reader: l.h}
+	return l.h.AsReadonly()
 }
 
 // String formats the current linked signal value and optional DebugName.
@@ -123,6 +127,7 @@ type linkedSignalNode[S, D any] struct {
 }
 
 func newLinkedSignalNode[S, D any](
+	rt *Runtime,
 	shorthand func() D,
 	source func() S,
 	computePrev func(src S, prev *LinkedPrevious[S, D]) D,
@@ -142,13 +147,19 @@ func newLinkedSignalNode[S, D any](
 		customSet:   customSet,
 	}
 	l.state = stateUnset
-	l.initConsumer(debugName, flags, l)
+	l.initConsumer(rt, debugName, flags, l)
 	return l
 }
 
+func (l *linkedSignalNode[S, D]) AsReadonly() ReadonlySignal[D] {
+	l.rt.checkGoroutine("LinkedSignal.AsReadonly", l.debugName)
+	return ReadonlySignal[D]{reader: l}
+}
+
 func (l *linkedSignalNode[S, D]) Get() D {
-	enterGoroutine("LinkedSignal.Get", l.debugName)
-	defer leaveGoroutine()
+	rt := l.rt
+	rt.enterGoroutine("LinkedSignal.Get", l.debugName)
+	defer rt.leaveGoroutine()
 
 	producerUpdateValueVersion(&l.consumerNode)
 	producerAccessed(&l.producerNode)
@@ -160,10 +171,11 @@ func (l *linkedSignalNode[S, D]) Get() D {
 }
 
 func (l *linkedSignalNode[S, D]) Set(newValue D) {
-	enterGoroutine("LinkedSignal.Set", l.debugName)
-	defer leaveGoroutine()
+	rt := l.rt
+	rt.enterGoroutine("LinkedSignal.Set", l.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	if l.customSet != nil {
 		l.invokeCustomSet(newValue)
@@ -173,20 +185,22 @@ func (l *linkedSignalNode[S, D]) Set(newValue D) {
 }
 
 func (l *linkedSignalNode[S, D]) invokeCustomSet(val D) {
-	prevConsumer, prevWatch := pauseReactiveContext()
-	defer resumeReactiveContext(prevConsumer, prevWatch)
+	rt := l.rt
+	prevConsumer, prevWatch := rt.pauseReactiveContext()
+	defer rt.resumeReactiveContext(prevConsumer, prevWatch)
 	l.customSet(val, l.rawSet)
 }
 
 func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
-	enterGoroutine("LinkedSignal.Set", l.debugName)
-	defer leaveGoroutine()
+	rt := l.rt
+	rt.enterGoroutine("LinkedSignal.Set", l.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	func() {
-		prev := setActiveConsumer(nil)
-		defer setActiveConsumer(prev)
+		prev := rt.setActiveConsumer(nil)
+		defer rt.setActiveConsumer(prev)
 		producerUpdateValueVersion(&l.consumerNode)
 	}()
 
@@ -200,24 +214,25 @@ func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
 	l.state = stateValue
 	l.removeFlag(flagUnset | flagCycleErrored)
 	l.version++
-	producerIncrementEpoch()
+	rt.producerIncrementEpoch()
 	l.markClean()
 	producerNotifyConsumers(&l.producerNode)
-	flushIfUnscheduled()
+	rt.flushIfUnscheduled()
 }
 
 func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
 	if updater == nil {
 		panic("signals: LinkedSignal.Update updater cannot be nil")
 	}
-	enterGoroutine("LinkedSignal.Update", l.debugName)
-	defer leaveGoroutine()
+	rt := l.rt
+	rt.enterGoroutine("LinkedSignal.Update", l.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	func() {
-		prev := setActiveConsumer(nil)
-		defer setActiveConsumer(prev)
+		prev := rt.setActiveConsumer(nil)
+		defer rt.setActiveConsumer(prev)
 		producerUpdateValueVersion(&l.consumerNode)
 	}()
 
@@ -235,10 +250,11 @@ func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
 }
 
 func (l *linkedSignalNode[S, D]) String() string {
-	enterGoroutine("LinkedSignal.String", l.debugName)
-	defer leaveGoroutine()
+	rt := l.rt
+	rt.enterGoroutine("LinkedSignal.String", l.debugName)
+	defer rt.leaveGoroutine()
 
-	val := Untrack(l.Get)
+	val := rt.Untrack(l.Get)
 	if l.debugName != "" {
 		return fmt.Sprintf("[LinkedSignal (%s): %v]", l.debugName, val)
 	}
@@ -252,6 +268,7 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 		panic(cyclePanicMsg)
 	}
 
+	rt := l.rt
 	oldVal := l.value
 	oldSrc := l.sourceValue
 	oldState := l.state
@@ -260,7 +277,7 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	l.state = stateComputing
 	l.addFlag(flagUnset)
 
-	prevConsumer := consumerBeforeComputation(&l.consumerNode)
+	prevConsumer := rt.consumerBeforeComputation(&l.consumerNode)
 	var newSrc S
 	var newVal D
 	wasEqual := false
@@ -268,11 +285,11 @@ func (l *linkedSignalNode[S, D]) recomputeValue() {
 	var caughtErr any
 
 	func() {
-		inComputedDepth++
+		rt.inComputedDepth++
 		defer func() {
-			inComputedDepth--
+			rt.inComputedDepth--
 		}()
-		defer consumerAfterComputation(&l.consumerNode, prevConsumer)
+		defer rt.consumerAfterComputation(&l.consumerNode, prevConsumer)
 		defer func() {
 			if rec := recover(); rec != nil {
 				if _, isCross := rec.(*CrossGoroutineError); isCross {

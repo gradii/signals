@@ -4,33 +4,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// withTestLoop simulates a UI/game frame scheduler that notifies wakeCh whenever Flush() is needed,
-// and provides flushUntil(t, cond) to drive Flush() on the owning goroutine without any Wait() API.
-func withTestLoop(t *testing.T) func(cond func() bool) {
+// withTestLoop simulates a UI/game frame scheduler that notifies wakeCh whenever rt.Flush() is needed,
+// and provides flushUntil(t, cond) to drive rt.Flush() on the owning goroutine without any Wait() API.
+func withTestLoop(t *testing.T) (*Runtime, func(cond func() bool)) {
 	t.Helper()
 	wakeCh := make(chan struct{}, 1)
-	prev := SetScheduler(func(_ func()) {
+	rt := NewRuntime(RuntimeOptions{Scheduler: func(_ func()) {
 		select {
 		case wakeCh <- struct{}{}:
 		default:
 		}
-	})
+	}})
 	t.Cleanup(func() {
-		SetScheduler(prev)
-		Flush()
+		rt.Flush()
 	})
 
-	return func(cond func() bool) {
+	return rt, func(cond func() bool) {
 		t.Helper()
-		Flush()
+		rt.Flush()
 		if cond() {
 			return
 		}
@@ -38,9 +39,9 @@ func withTestLoop(t *testing.T) func(cond func() bool) {
 		for !cond() {
 			select {
 			case <-wakeCh:
-				Flush()
+				rt.Flush()
 			case <-deadline:
-				t.Fatal("timed out waiting for Resource condition on Flush()")
+				t.Fatal("timed out waiting for Resource condition on rt.Flush()")
 			}
 		}
 	}
@@ -49,12 +50,12 @@ func withTestLoop(t *testing.T) func(cond func() bool) {
 // Comprehensive Resource test suite aligned with Angular's resource_spec.ts + Go context cancellation.
 func TestResource(t *testing.T) {
 	t.Run("exposes loading and resolved status and data based on reactive params via Flush", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
-		counter := NewSignal(0)
+		counter := rt.NewSignal(0)
 		gate := make(chan struct{})
 
-		res := NewResource(
+		res := rt.NewResource(
 			counter.Get,
 			func(ctx context.Context, c int) (string, error) {
 				if c == 0 {
@@ -91,12 +92,12 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("reports idle as PreviousStatus on first load and accurate PreviousStatus thereafter", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
-		id := NewSignal(1)
+		id := rt.NewSignal(1)
 		var seenPrev []ResourceStatus
 
-		res := NewResourceWithOpt(
+		res := rt.NewResourceWithOpt(
 			func() (int, bool) { return id.Get(), true },
 			func(ctx context.Context, req ResourceRequest[int]) (int, error) {
 				seenPrev = append(seenPrev, req.PreviousStatus)
@@ -135,13 +136,13 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("cancels in-flight context on param change and discards stale out-of-order responses", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
-		query := NewSignal("first")
+		query := rt.NewSignal("first")
 		firstStarted := make(chan struct{})
 		firstCancelled := make(chan struct{})
 
-		res := NewResource(
+		res := rt.NewResource(
 			query.Get,
 			func(ctx context.Context, q string) (string, error) {
 				if q == "first" {
@@ -157,7 +158,7 @@ func TestResource(t *testing.T) {
 
 		<-firstStarted
 		query.Set("second")
-		Flush() // triggers loadEffect to cancel "first" and launch "second"
+		rt.Flush() // triggers loadEffect to cancel "first" and launch "second"
 
 		select {
 		case <-firstCancelled:
@@ -171,14 +172,14 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("supports Idle opt-out via NewResourceWithOpt and cancels active load when transitioning to Idle", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
-		userID := NewSignal(0)
+		userID := rt.NewSignal(0)
 		loaderCalls := atomic.Int32{}
 		started := make(chan struct{})
 		cancelled := make(chan struct{})
 
-		res := NewResourceWithOpt(
+		res := rt.NewResourceWithOpt(
 			func() (int, bool) {
 				uid := userID.Get()
 				if uid <= 0 {
@@ -212,10 +213,10 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, "u:1", res.Value())
 
 		userID.Set(7)
-		Flush()
+		rt.Flush()
 		<-started
 		userID.Set(0)
-		Flush()
+		rt.Flush()
 
 		select {
 		case <-cancelled:
@@ -227,12 +228,12 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("handles loader error, loader panic, and params panic with Value() ResourceValueError and Get()", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
 		sentinel := errors.New("network down")
-		mode := NewSignal("err")
+		mode := rt.NewSignal("err")
 
-		res := NewResource(
+		res := rt.NewResource(
 			func() string {
 				m := mode.Get()
 				if m == "param-panic" {
@@ -283,7 +284,7 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, ResourceError, res.Status())
 
 		mode.Set("param-panic")
-		Flush()
+		rt.Flush()
 		assert.Equal(t, ResourceError, res.Status())
 		assert.Contains(t, res.Error().Error(), "bad param")
 		assert.False(t, res.Reload(), "Reload must return false when params() itself panicked and produced no params")
@@ -295,12 +296,12 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("Reload retains previous value during Reloading and avoids re-running Value() effects when unchanged", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
 		fetchCount := atomic.Int32{}
 		blockReload := make(chan struct{})
 
-		res := NewResource[struct{}, string](
+		res := rt.NewResource[struct{}, string](
 			nil,
 			func(ctx context.Context, _ struct{}) (string, error) {
 				n := fetchCount.Add(1)
@@ -322,7 +323,7 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, "same-payload", res.Value())
 
 		valueEffectRuns := 0
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			_ = res.Value()
 			valueEffectRuns++
 		})
@@ -330,7 +331,7 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, 1, valueEffectRuns)
 
 		assert.True(t, res.Reload())
-		Flush()
+		rt.Flush()
 		assert.Equal(t, ResourceReloading, res.Status())
 		assert.True(t, res.IsLoading())
 		assert.True(t, res.HasValue())
@@ -349,14 +350,14 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("Set, Update, AsReadonly, and DestroyRef cancellation work cleanly", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
-		id := NewSignal(1)
+		id := rt.NewSignal(1)
 		started := make(chan struct{})
 		cancelled := make(chan struct{})
 
-		destroyRef := NewDestroyRef()
-		res := NewResource(
+		destroyRef := rt.NewDestroyRef()
+		res := rt.NewResource(
 			id.Get,
 			func(ctx context.Context, v int) (int, error) {
 				if v == 2 {
@@ -387,7 +388,7 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, 0.0, equalSetAllocs, "equal Resource.Set and Resource.AsReadonly must be 0 allocs/op")
 
 		id.Set(2)
-		Flush()
+		rt.Flush()
 		<-started
 		destroyRef.Destroy()
 
@@ -400,17 +401,17 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("20 parallel Resources fan out across goroutines and coalesce via SetScheduler + Flush", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
 		const count = 20
-		destroyRef := NewDestroyRef()
+		destroyRef := rt.NewDestroyRef()
 		defer destroyRef.Destroy()
 
-		mult := NewSignal(2)
+		mult := rt.NewSignal(2)
 		resources := make([]*Resource[int], count)
 		for i := range count {
 			idx := i + 1
-			resources[i] = NewResource(
+			resources[i] = rt.NewResource(
 				func() int { return idx * mult.Get() },
 				func(ctx context.Context, p int) (int, error) {
 					time.Sleep(2 * time.Millisecond)
@@ -420,7 +421,7 @@ func TestResource(t *testing.T) {
 			)
 		}
 
-		total := NewComputed(func() int {
+		total := rt.NewComputed(func() int {
 			sum := 0
 			for _, r := range resources {
 				if !r.HasValue() {
@@ -432,7 +433,7 @@ func TestResource(t *testing.T) {
 		})
 
 		observed := -1
-		_ = Effect(func() {
+		_ = rt.Effect(func() {
 			observed = total.Get()
 		}, EffectOptions{DestroyRef: destroyRef})
 
@@ -441,22 +442,23 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("discards stale inbox completion when params change on main goroutine in the same frame before Flush", func(t *testing.T) {
+		rt := NewRuntime()
 		inboxPosted := make(chan struct{}, 4)
-		prev := SetScheduler(func(_ func()) {
+		prev := rt.SetScheduler(func(_ func()) {
 			select {
 			case inboxPosted <- struct{}{}:
 			default:
 			}
 		})
 		defer func() {
-			SetScheduler(prev)
-			Flush()
+			rt.SetScheduler(prev)
+			rt.Flush()
 		}()
 
-		id := NewSignal(1)
+		id := rt.NewSignal(1)
 		allowReq1Finish := make(chan struct{})
 
-		res := NewResource(
+		res := rt.NewResource(
 			id.Get,
 			func(ctx context.Context, v int) (string, error) {
 				if v == 1 {
@@ -475,19 +477,19 @@ func TestResource(t *testing.T) {
 			t.Fatal("timed out waiting for req 1 ScheduleAsync delivery")
 		}
 
-		// BEFORE Flush() drains inboxActive, change id to 2 on the main goroutine!
+		// BEFORE rt.Flush() drains inboxActive, change id to 2 on the main goroutine!
 		// Now inboxActive holds req 1's completion while effectActive holds runLoadEffect for id == 2.
 		id.Set(2)
 
-		// Flush() drains inboxActive first, then runs effectActive:
+		// rt.Flush() drains inboxActive first, then runs effectActive:
 		// req 1's stale payload-1 MUST be discarded, and req 2 MUST be launched and resolved!
-		Flush()
+		rt.Flush()
 
 		deadline := time.After(2 * time.Second)
 		for res.IsLoading() {
 			select {
 			case <-inboxPosted:
-				Flush()
+				rt.Flush()
 			case <-deadline:
 				t.Fatal("timed out waiting for req 2 to resolve after same-frame param change")
 			}
@@ -497,22 +499,23 @@ func TestResource(t *testing.T) {
 	})
 
 	t.Run("panics immediately when constructed with nil loader or updated with nil updater", func(t *testing.T) {
+		rt := NewRuntime()
 		assert.Panics(t, func() {
-			_ = NewResource[int, string](nil, nil)
+			_ = rt.NewResource[int, string](nil, nil)
 		})
 		assert.Panics(t, func() {
-			_ = NewResourceWithOpt[int, string](nil, nil)
+			_ = rt.NewResourceWithOpt[int, string](nil, nil)
 		})
 	})
 
 	t.Run("Resource Set/Update/Reload panic before side-effects inside Computed and destroyed DestroyRef skips params", func(t *testing.T) {
-		flushUntil := withTestLoop(t)
+		rt, flushUntil := withTestLoop(t)
 
 		started := make(chan struct{})
 		release := make(chan struct{})
 		cancelled := atomic.Bool{}
 
-		res := NewResource[struct{}, int](
+		res := rt.NewResource[struct{}, int](
 			nil,
 			func(ctx context.Context, _ struct{}) (int, error) {
 				close(started)
@@ -529,22 +532,22 @@ func TestResource(t *testing.T) {
 		<-started
 
 		updaterRan := false
-		badSet := NewComputed(func() int {
+		badSet := rt.NewComputed(func() int {
 			res.Set(999)
 			return 0
 		})
-		badUpdate := NewComputed(func() int {
+		badUpdate := rt.NewComputed(func() int {
 			res.Update(func(v int) int {
 				updaterRan = true
 				return v + 1
 			})
 			return 0
 		})
-		badReload := NewComputed(func() int {
+		badReload := rt.NewComputed(func() int {
 			_ = res.Reload()
 			return 0
 		})
-		badDestroy := NewComputed(func() int {
+		badDestroy := rt.NewComputed(func() int {
 			res.Destroy()
 			return 0
 		})
@@ -561,10 +564,10 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, 77, res.Value())
 
 		// Already-destroyed DestroyRef must not invoke params() or loader().
-		dead := NewDestroyRef()
+		dead := rt.NewDestroyRef()
 		dead.Destroy()
 		paramsCalled := 0
-		deadRes := NewResource(
+		deadRes := rt.NewResource(
 			func() int {
 				paramsCalled++
 				return 1
@@ -578,9 +581,9 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, ResourceIdle, deadRes.Status())
 
 		// Resource.Update inside Effect untracks self-read while tracking external signals read inside updater.
-		delta := NewSignal(3)
+		delta := rt.NewSignal(3)
 		effectRuns := 0
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			effectRuns++
 			res.Update(func(curr int) int {
 				return curr + delta.Get()
@@ -591,12 +594,135 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, 80, res.Value())
 
 		res.Set(100) // self-mutation must not re-trigger Effect
-		Flush()
+		rt.Flush()
 		assert.Equal(t, 1, effectRuns)
 
 		delta.Set(10) // external signal read inside updater MUST re-trigger Effect
-		Flush()
+		rt.Flush()
 		assert.Equal(t, 2, effectRuns)
 		assert.Equal(t, 110, res.Value())
+	})
+
+	t.Run("Resource.Get honors Equal on Reload, Destroy works in read-only Watch, notification-phase DestroyRef preserves fns, and Destroy releases memory", func(t *testing.T) {
+		rt, flushUntil := withTestLoop(t)
+
+		// 1. Resource.Get() honors ResourceOptions.Equal so unchanged Reload() does not spuriously re-run Effects.
+		type box struct {
+			id  int
+			tag string
+		}
+		rev := 0
+		eqRes := rt.NewResource(
+			nil,
+			func(ctx context.Context, _ struct{}) (box, error) {
+				rev++
+				return box{id: 7, tag: fmt.Sprintf("r%d", rev)}, nil
+			},
+			ResourceOptions[box]{
+				DefaultValue: box{id: 0},
+				Equal:        func(a, b box) bool { return a.id == b.id },
+			},
+		)
+		defer eqRes.Destroy()
+
+		getRuns := 0
+		var lastBox box
+		getEff := rt.Effect(func() {
+			v, err := eqRes.Get()
+			require.NoError(t, err)
+			lastBox = v
+			getRuns++
+		})
+		defer getEff.Destroy()
+
+		flushUntil(func() bool { return !eqRes.IsLoading() })
+		assert.Equal(t, 7, lastBox.id)
+		runsAfterInitialResolve := getRuns
+
+		require.True(t, eqRes.Reload())
+		flushUntil(func() bool { return !eqRes.IsLoading() })
+		assert.Equal(t, runsAfterInitialResolve, getRuns, "Resource.Get Effect must not re-run when Reload resolves an Equal value")
+
+		// 2. DestroyRef.Destroy() during notification phase panics BEFORE wiping fns so deferred Destroy still cancels Resource.
+		dRef := rt.NewDestroyRef()
+		var bgCancelled atomic.Bool
+		bgGate := make(chan struct{})
+		guardedRes := rt.NewResource(
+			nil,
+			func(ctx context.Context, _ struct{}) (int, error) {
+				<-ctx.Done()
+				bgCancelled.Store(true)
+				close(bgGate)
+				return 0, ctx.Err()
+			},
+			ResourceOptions[int]{DestroyRef: dRef},
+		)
+		_ = guardedRes
+
+		trig := rt.NewSignal(0)
+		notifW := rt.CreateWatch(
+			func() { _ = trig.Get() },
+			func(_ *Watch) {
+				assert.PanicsWithValue(t, "signals: cannot call DestroyRef.Destroy during notification phase", func() {
+					dRef.Destroy()
+				})
+				assert.PanicsWithValue(t, "signals: cannot call Resource.Destroy during notification phase", func() {
+					guardedRes.Destroy()
+				})
+			},
+			false,
+		)
+		defer notifW.Destroy()
+		notifW.Run()
+		trig.Set(1)
+		assert.False(t, bgCancelled.Load(), "rejected notification-phase Destroy must not leak or half-destroy")
+
+		// Destroying inside a read-only CreateWatch.Run(..., allowSignalWrites=false) succeeds cleanly!
+		roDestroyW := rt.CreateWatch(func() {
+			dRef.Destroy()
+		}, nil, false)
+		defer roDestroyW.Destroy()
+		roDestroyW.Run()
+
+		select {
+		case <-bgGate:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for DestroyRef.Destroy to cancel Resource after rejected notification-phase call")
+		}
+		assert.True(t, bgCancelled.Load())
+
+		// 3. Direct res.Destroy() inside read-only CreateWatch.Run(..., false) also succeeds AND releases heavy payloads for GC
+		//    even while caller retains *Resource[T].
+		type bigPayload [1 << 16]byte
+		var wpVal weak.Pointer[bigPayload]
+		var wpParam weak.Pointer[bigPayload]
+
+		paramSig := rt.NewSignal(new(bigPayload))
+		wpParam = weak.Make(paramSig.Get())
+
+		heavyRes := rt.NewResource(
+			paramSig.Get,
+			func(ctx context.Context, _ *bigPayload) (*bigPayload, error) {
+				return new(bigPayload), nil
+			},
+		)
+		flushUntil(func() bool { return !heavyRes.IsLoading() })
+		wpVal = weak.Make(heavyRes.Value())
+		_ = heavyRes.Error()
+
+		// Drop external signal's reference to bigPayload, then destroy heavyRes inside a read-only Watch while keeping heavyRes alive.
+		paramSig.Set(nil)
+		rt.Flush()
+
+		roDirectW := rt.CreateWatch(func() {
+			heavyRes.Destroy()
+		}, nil, false)
+		defer roDirectW.Destroy()
+		assert.NotPanics(t, func() { roDirectW.Run() })
+
+		forceGC()
+		assert.Nil(t, wpVal.Value(), "destroyed Resource must not pin last resolved T in valueComp while *Resource[T] is retained")
+		assert.Nil(t, wpParam.Value(), "destroyed Resource must not pin last request R in paramsComp/extReq/state while *Resource[T] is retained")
+		runtime.KeepAlive(heavyRes)
 	})
 }

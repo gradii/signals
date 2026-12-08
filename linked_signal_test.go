@@ -13,8 +13,9 @@ import (
 // Ported from Angular packages/core/test/signals/linked_signal_spec.ts
 func TestLinkedSignal(t *testing.T) {
 	t.Run("should conform to writable signals contract (WithPrev and shorthand)", func(t *testing.T) {
-		src := NewSignal("foo")
-		firstLetter := NewLinkedSignalWithPrev(src.Get, func(s string, _ *LinkedPrevious[string, string]) string {
+		rt := NewRuntime()
+		src := rt.NewSignal("foo")
+		firstLetter := rt.NewLinkedSignalWithPrev(src.Get, func(s string, _ *LinkedPrevious[string, string]) string {
 			return s[:1]
 		})
 
@@ -27,7 +28,7 @@ func TestLinkedSignal(t *testing.T) {
 		readonly := firstLetter.AsReadonly()
 		assert.Equal(t, "b", readonly.Get())
 
-		short := NewLinkedSignal(func() string { return src.Get()[:1] })
+		short := rt.NewLinkedSignal(func() string { return src.Get()[:1] })
 		short.Set("x")
 		assert.Equal(t, "x", short.Get())
 		short.Update(func(string) string { return "y" })
@@ -36,8 +37,9 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should expose initial value calculated from source and reset when source changes", func(t *testing.T) {
-		src := NewSignal("foo")
-		firstLetter := NewLinkedSignal(func() string { return src.Get()[:1] })
+		rt := NewRuntime()
+		src := rt.NewSignal("foo")
+		firstLetter := rt.NewLinkedSignal(func() string { return src.Get()[:1] })
 
 		assert.Equal(t, "f", firstLetter.Get())
 
@@ -46,8 +48,9 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should reset overridden state when upstream dependencies change", func(t *testing.T) {
-		options := NewSignal([]string{"apple", "banana", "fig"})
-		choice := NewLinkedSignal(func() string { return options.Get()[0] })
+		rt := NewRuntime()
+		options := rt.NewSignal([]string{"apple", "banana", "fig"})
+		choice := rt.NewLinkedSignal(func() string { return options.Get()[0] })
 
 		assert.Equal(t, "apple", choice.Get())
 
@@ -59,8 +62,9 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should NOT pull upstream if overridden before first Get until source subsequently changes", func(t *testing.T) {
-		options := NewSignal([]string{"apple", "banana", "fig"})
-		choice := NewLinkedSignal(func() string { return options.Get()[0] })
+		rt := NewRuntime()
+		options := rt.NewSignal([]string{"apple", "banana", "fig"})
+		choice := rt.NewLinkedSignal(func() string { return options.Get()[0] })
 
 		choice.Set("banana")
 		assert.Equal(t, "banana", choice.Get())
@@ -70,8 +74,9 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should keep manually set value if written AFTER source change before reading", func(t *testing.T) {
-		options := NewSignal([]string{"apple", "banana", "fig"})
-		choice := NewLinkedSignal(func() string { return options.Get()[0] })
+		rt := NewRuntime()
+		options := rt.NewSignal([]string{"apple", "banana", "fig"})
+		choice := rt.NewLinkedSignal(func() string { return options.Get()[0] })
 
 		assert.Equal(t, "apple", choice.Get())
 
@@ -81,10 +86,11 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should provide previous source and value to computation when available", func(t *testing.T) {
-		options := NewSignal([]string{"apple", "banana", "fig"})
+		rt := NewRuntime()
+		options := rt.NewSignal([]string{"apple", "banana", "fig"})
 		var seenPrev []*LinkedPrevious[[]string, string]
 
-		choice := NewLinkedSignalWithPrev(
+		choice := rt.NewLinkedSignalWithPrev(
 			options.Get,
 			func(opts []string, prev *LinkedPrevious[[]string, string]) string {
 				if prev == nil {
@@ -121,10 +127,11 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should track reactive reads inside computation in addition to source", func(t *testing.T) {
-		options := NewSignal([]string{"apple", "banana", "fig"})
-		idx := NewSignal(0)
+		rt := NewRuntime()
+		options := rt.NewSignal([]string{"apple", "banana", "fig"})
+		idx := rt.NewSignal(0)
 
-		choice := NewLinkedSignalWithPrev(
+		choice := rt.NewLinkedSignalWithPrev(
 			options.Get,
 			func(opts []string, _ *LinkedPrevious[[]string, string]) string {
 				return opts[idx.Get()]
@@ -147,20 +154,21 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should work with and without live Effect consumers on manual Set and Update", func(t *testing.T) {
+		rt := NewRuntime()
 		for _, withLiveEffect := range []bool{false, true} {
 			var prevSched func(func())
 			if withLiveEffect {
-				prevSched = SetScheduler(func(func()) {})
+				prevSched = rt.SetScheduler(func(func()) {})
 			}
 
-			counter := NewSignal(0)
-			options := NewSignal([]string{"apple", "banana", "fig"})
-			choice := NewLinkedSignal(func() string { return options.Get()[0] })
+			counter := rt.NewSignal(0)
+			options := rt.NewSignal([]string{"apple", "banana", "fig"})
+			choice := rt.NewLinkedSignal(func() string { return options.Get()[0] })
 			assert.Equal(t, "apple", choice.Get())
 
 			var ref *EffectRef
 			if withLiveEffect {
-				ref = Effect(func() { _ = choice.Get() })
+				ref = rt.Effect(func() { _ = choice.Get() })
 			}
 
 			options.Set([]string{"peach", "kiwi", "melon"})
@@ -175,14 +183,15 @@ func TestLinkedSignal(t *testing.T) {
 
 			if ref != nil {
 				ref.Destroy()
-				SetScheduler(prevSched)
+				rt.SetScheduler(prevSched)
 			}
 		}
 	})
 
 	t.Run("should support custom Equal and DebugName", func(t *testing.T) {
-		src := NewSignal(0)
-		approx := NewLinkedSignal(
+		rt := NewRuntime()
+		src := rt.NewSignal(0)
+		approx := rt.NewLinkedSignal(
 			func() int { return src.Get() },
 			LinkedSignalOptions[int]{
 				Equal: func(a, b int) bool {
@@ -193,7 +202,7 @@ func TestLinkedSignal(t *testing.T) {
 		)
 
 		reads := 0
-		downstream := NewComputed(func() string {
+		downstream := rt.NewComputed(func() string {
 			reads++
 			return fmt.Sprintf("%d:%d", approx.Get(), reads)
 		})
@@ -212,11 +221,12 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should cache errors, disallow Update while errored, allow Set override, and pass nil prev after error", func(t *testing.T) {
-		shouldFail := NewSignal(true)
-		src := NewSignal("apple")
+		rt := NewRuntime()
+		shouldFail := rt.NewSignal(true)
+		src := rt.NewSignal("apple")
 		var seenPrev []*LinkedPrevious[string, string]
 
-		linked := NewLinkedSignalWithPrev(
+		linked := rt.NewLinkedSignalWithPrev(
 			func() string {
 				if shouldFail.Get() {
 					panic("source failed")
@@ -263,8 +273,9 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should disallow writing to other signals inside source or computation", func(t *testing.T) {
-		ext := NewSignal(0)
-		bad := NewLinkedSignal(func() int {
+		rt := NewRuntime()
+		ext := rt.NewSignal(0)
+		bad := rt.NewLinkedSignal(func() int {
 			ext.Set(99)
 			return 1
 		})
@@ -273,8 +284,9 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should support custom Set interceptor routing writes or calling rawSet", func(t *testing.T) {
-		celsius := NewSignal(0.0)
-		fahrenheit := NewLinkedSignal(
+		rt := NewRuntime()
+		celsius := rt.NewSignal(0.0)
+		fahrenheit := rt.NewLinkedSignal(
 			func() float64 { return celsius.Get()*1.8 + 32 },
 			LinkedSignalOptions[float64]{
 				Set: func(newF float64, rawSet func(float64)) {
@@ -304,13 +316,14 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("should bump version on consecutive panics so recovering consumers observe updated error", func(t *testing.T) {
-		step := NewSignal(1)
-		failing := NewLinkedSignal(func() int {
+		rt := NewRuntime()
+		step := rt.NewSignal(1)
+		failing := rt.NewLinkedSignal(func() int {
 			panic(fmt.Sprintf("linked-err-%d", step.Get()))
 		})
 
 		var seen []string
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			defer func() {
 				if rec := recover(); rec != nil {
 					seen = append(seen, fmt.Sprint(rec))
@@ -327,11 +340,12 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("passes nil prev when initial source panicked even if manually overridden via Set before first valid source", func(t *testing.T) {
+		rt := NewRuntime()
 		type cfg struct{ host string }
-		ready := NewSignal(false)
+		ready := rt.NewSignal(false)
 		var gotNonNilPrev bool
 
-		ls := NewLinkedSignalWithPrev(
+		ls := rt.NewLinkedSignalWithPrev(
 			func() *cfg {
 				if !ready.Get() {
 					panic("not ready")
@@ -359,21 +373,22 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("custom Set interceptor runs untracked so caller Effect does not subscribe to helper signals", func(t *testing.T) {
-		base := NewSignal(0)
-		offset := NewSignal(10)
-		ls := NewLinkedSignal(
+		rt := NewRuntime()
+		base := rt.NewSignal(0)
+		offset := rt.NewSignal(10)
+		ls := rt.NewLinkedSignal(
 			func() int { return base.Get() },
 			LinkedSignalOptions[int]{
 				Set: func(v int, rawSet func(int)) {
-					assert.Panics(t, func() { OnCleanup(func() {}) })
+					assert.Panics(t, func() { rt.OnCleanup(func() {}) })
 					rawSet(v + offset.Get())
 				},
 			},
 		)
 
-		trigger := NewSignal(1)
+		trigger := rt.NewSignal(1)
 		effectRuns := 0
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			effectRuns++
 			ls.Set(trigger.Get())
 		})
@@ -387,14 +402,15 @@ func TestLinkedSignal(t *testing.T) {
 	})
 
 	t.Run("LinkedSignal.Update untracks self-read while tracking external signals read inside updater", func(t *testing.T) {
-		src := NewSignal("s2")
-		ls := NewLinkedSignal(func() string {
+		rt := NewRuntime()
+		src := rt.NewSignal("s2")
+		ls := rt.NewLinkedSignal(func() string {
 			return "val:" + src.Get()
 		})
 
-		suffix := NewSignal("!")
+		suffix := rt.NewSignal("!")
 		runs := 0
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			runs++
 			ls.Update(func(cur string) string {
 				return cur + suffix.Get()

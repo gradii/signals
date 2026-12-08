@@ -43,8 +43,9 @@ func (s ResourceStatus) String() string {
 	}
 }
 
-// ResourceValueError is panicked by Resource.Value() when read while Status() == ResourceError.
-// Use Resource.Get(), Resource.HasValue(), or Resource.Error() to inspect errors without panicking.
+// ResourceValueError is panicked by [Resource.Value] and [Resource.Update] when invoked while
+// Status() == ResourceError. Use [Resource.Get], [Resource.HasValue], or [Resource.Error] to
+// inspect errors without panicking, or [Resource.Set] to overwrite an error state locally.
 type ResourceValueError struct {
 	Err error
 }
@@ -82,6 +83,7 @@ type resourceHandle[T any] interface {
 	Update(func(T) T)
 	Reload() bool
 	Destroy()
+	AsReadonly() ReadonlyResource[T]
 }
 
 // ReadonlyResource is a zero-allocation read-only value projection of a Resource.
@@ -96,11 +98,11 @@ func (r ReadonlyResource[T]) IsLoading() bool        { return r.h.IsLoading() }
 func (r ReadonlyResource[T]) Error() error           { return r.h.Error() }
 func (r ReadonlyResource[T]) HasValue() bool         { return r.h.HasValue() }
 
-// Resource bridges synchronous single-goroutine signals with concurrent background goroutines.
-// Dependencies are tracked synchronously in params on the owning goroutine; loader executes
+// Resource bridges synchronous single-goroutine signals on a Runtime with concurrent background goroutines.
+// Dependencies are tracked synchronously in params on the Runtime's owning goroutine; loader executes
 // concurrently in a background goroutine with automatic context cancellation on param changes,
 // manual Set overrides, Reload, or Destroy/DestroyRef teardown, and delivers results back via
-// ScheduleAsync to be applied on the owning goroutine during Flush().
+// [Runtime.ScheduleAsync] to be applied on the owning goroutine during [Runtime.Flush].
 type Resource[T any] struct {
 	h resourceHandle[T]
 }
@@ -128,10 +130,12 @@ func (r *Resource[T]) HasValue() bool { return r.h.HasValue() }
 func (r *Resource[T]) Set(value T) { r.h.Set(value) }
 
 // Update reads the current value untracked, applies updater, and sets the local override.
+// Panics with *ResourceValueError if the resource is currently in ResourceError state.
 func (r *Resource[T]) Update(updater func(current T) T) { r.h.Update(updater) }
 
 // Reload re-runs the background loader for the current params while retaining the previous value
-// in ResourceReloading status. Returns false if currently Idle, Loading, or already Reloading.
+// in ResourceReloading status. Returns false if destroyed, opted out without active params, in
+// ResourceError due to a params panic, or currently Idle, Loading, or already Reloading.
 func (r *Resource[T]) Reload() bool { return r.h.Reload() }
 
 // Destroy cancels any in-flight load, tears down internal reactive watchers, and transitions to ResourceIdle.
@@ -139,17 +143,17 @@ func (r *Resource[T]) Destroy() { r.h.Destroy() }
 
 // AsReadonly returns a zero-allocation read-only projection of this Resource.
 func (r *Resource[T]) AsReadonly() ReadonlyResource[T] {
-	checkGoroutine("Resource.AsReadonly", "")
-	return ReadonlyResource[T]{h: r.h}
+	return r.h.AsReadonly()
 }
 
-// NewResource creates a Resource from reactive params and a background loader goroutine.
+// NewResource creates a Resource bound to rt from reactive params and a background loader goroutine.
 // If params is nil, loader runs once initially and thereafter only when Reload() is called.
-func NewResource[R, T any](
+func (rt *Runtime) NewResource[R, T any](
 	params func() R,
 	loader func(ctx context.Context, params R) (T, error),
 	options ...ResourceOptions[T],
 ) *Resource[T] {
+	rt.mustNotBeNil()
 	if loader == nil {
 		panic("signals: NewResource loader cannot be nil")
 	}
@@ -159,7 +163,7 @@ func NewResource[R, T any](
 			return params(), true
 		}
 	}
-	return NewResourceWithOpt(
+	return rt.NewResourceWithOpt(
 		optParams,
 		func(ctx context.Context, req ResourceRequest[R]) (T, error) {
 			return loader(ctx, req.Params)
@@ -168,13 +172,14 @@ func NewResource[R, T any](
 	)
 }
 
-// NewResourceWithOpt creates a Resource whose params function can return (zero, false) to opt out
+// NewResourceWithOpt creates a Resource bound to rt whose params function can return (zero, false) to opt out
 // of loading and stay in ResourceIdle state, and whose loader receives ResourceRequest[R] (including PreviousStatus).
-func NewResourceWithOpt[R, T any](
+func (rt *Runtime) NewResourceWithOpt[R, T any](
 	params func() (R, bool),
 	loader func(ctx context.Context, req ResourceRequest[R]) (T, error),
 	options ...ResourceOptions[T],
 ) *Resource[T] {
+	rt.mustNotBeNil()
 	if loader == nil {
 		panic("signals: NewResourceWithOpt loader cannot be nil")
 	}
@@ -182,10 +187,13 @@ func NewResourceWithOpt[R, T any](
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	enterGoroutine("NewResource", opts.DebugName)
-	defer leaveGoroutine()
+	if opts.DestroyRef != nil && opts.DestroyRef.rt != rt {
+		panic("signals: DestroyRef belongs to a different Runtime")
+	}
+	rt.enterGoroutine("Runtime.NewResource", opts.DebugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	if params == nil {
 		params = func() (R, bool) {
@@ -193,7 +201,7 @@ func NewResourceWithOpt[R, T any](
 			return zero, true
 		}
 	}
-	impl := newResourceImpl(params, loader, opts)
+	impl := newResourceImpl(rt, params, loader, opts)
 	return &Resource[T]{h: impl}
 }
 
@@ -220,10 +228,12 @@ type resourceState[R, T any] struct {
 }
 
 type resourceImpl[R, T any] struct {
+	rt            *Runtime
 	defaultValue  T
 	equal         EqualFn[T]
 	comparableVal bool
 	debugName     string
+	paramsFn      func() (R, bool)
 	loader        func(ctx context.Context, req ResourceRequest[R]) (T, error)
 
 	destroyed   bool
@@ -231,6 +241,7 @@ type resourceImpl[R, T any] struct {
 	activeReqID uint64
 	cancelLoad  context.CancelFunc
 
+	paramsComp    *Computed[paramPair[R]]
 	extReq        *LinkedSignal[wrappedReq[R]]
 	state         *LinkedSignal[resourceState[R, T]]
 	effectRef     *EffectRef
@@ -249,30 +260,36 @@ func wrapPanicAsError(rec any) error {
 }
 
 func newResourceImpl[R, T any](
+	rt *Runtime,
 	params func() (R, bool),
 	loader func(ctx context.Context, req ResourceRequest[R]) (T, error),
 	opts ResourceOptions[T],
 ) *resourceImpl[R, T] {
 	res := &resourceImpl[R, T]{
+		rt:            rt,
 		defaultValue:  opts.DefaultValue,
 		equal:         opts.Equal,
 		comparableVal: opts.Equal == nil && isStrictlyComparableType[T](),
 		debugName:     opts.DebugName,
+		paramsFn:      params,
 		loader:        loader,
 	}
 
-	paramsComp := NewComputed(func() paramPair[R] {
-		if res.destroyed {
+	res.paramsComp = rt.NewComputed(func() paramPair[R] {
+		if res.destroyed || res.paramsFn == nil {
 			return paramPair[R]{}
 		}
-		val, ok := params()
+		val, ok := res.paramsFn()
 		return paramPair[R]{val: val, ok: ok}
 	})
 
 	alwaysChangedReq := func(_, _ wrappedReq[R]) bool { return false }
 	alwaysChangedState := func(_, _ resourceState[R, T]) bool { return false }
 
-	res.extReq = NewLinkedSignal(func() (out wrappedReq[R]) {
+	res.extReq = rt.NewLinkedSignal(func() (out wrappedReq[R]) {
+		if res.destroyed || res.paramsComp == nil {
+			return wrappedReq[R]{}
+		}
 		defer func() {
 			if rec := recover(); rec != nil {
 				if _, isCross := rec.(*CrossGoroutineError); isCross {
@@ -284,7 +301,7 @@ func newResourceImpl[R, T any](
 				}
 			}
 		}()
-		pair := paramsComp.Get()
+		pair := res.paramsComp.Get()
 		return wrappedReq[R]{
 			params:    pair.val,
 			hasParams: pair.ok,
@@ -293,7 +310,7 @@ func newResourceImpl[R, T any](
 		Equal: alwaysChangedReq,
 	})
 
-	res.state = NewLinkedSignalWithPrev(
+	res.state = rt.NewLinkedSignalWithPrev(
 		res.extReq.Get,
 		func(req wrappedReq[R], prev *LinkedPrevious[wrappedReq[R], resourceState[R, T]]) resourceState[R, T] {
 			res.nextReqSeq++
@@ -362,13 +379,18 @@ func newResourceImpl[R, T any](
 		return res
 	}
 
-	res.effectRef = Effect(res.runLoadEffect)
+	res.effectRef = rt.Effect(res.runLoadEffect)
 
 	if opts.DestroyRef != nil {
 		opts.DestroyRef.OnDestroy(res.Destroy)
 	}
 
 	return res
+}
+
+func (r *resourceImpl[R, T]) AsReadonly() ReadonlyResource[T] {
+	r.rt.checkGoroutine("Resource.AsReadonly", r.debugName)
+	return ReadonlyResource[T]{h: r}
 }
 
 func (r *resourceImpl[R, T]) abortInProgress() {
@@ -380,9 +402,10 @@ func (r *resourceImpl[R, T]) abortInProgress() {
 }
 
 func (r *resourceImpl[R, T]) runLoadEffect() {
+	rt := r.rt
 	// Track ONLY extReq so delivering state updates never re-triggers runLoadEffect.
 	_ = r.extReq.Get()
-	st := Untrack(r.state.Get)
+	st := rt.Untrack(r.state.Get)
 
 	r.abortInProgress()
 
@@ -425,7 +448,7 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 			val, err = loader(ctx, reqArg)
 		}()
 
-		ScheduleAsync(func() {
+		rt.ScheduleAsync(func() {
 			if fatalCrossErr != nil {
 				if r.activeReqID == reqID {
 					r.abortInProgress()
@@ -437,7 +460,7 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 			}
 			// Pull r.state untracked first so any same-frame upstream params change queued
 			// before Flush() advances st.reqID and discards this stale completion cleanly.
-			if st := Untrack(r.state.Get); st.reqID != reqID {
+			if st := rt.Untrack(r.state.Get); st.reqID != reqID {
 				return
 			}
 			r.abortInProgress()
@@ -466,9 +489,10 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 }
 
 func (r *resourceImpl[R, T]) Value() T {
-	checkGoroutine("Resource.Value", r.debugName)
+	rt := r.rt
+	rt.checkGoroutine("Resource.Value", r.debugName)
 	if r.valueComp == nil {
-		r.valueComp = NewComputed(func() T {
+		r.valueComp = rt.NewComputed(func() T {
 			st := r.state.Get()
 			if st.status == ResourceError {
 				panic(&ResourceValueError{Err: st.err})
@@ -486,21 +510,18 @@ func (r *resourceImpl[R, T]) Value() T {
 }
 
 func (r *resourceImpl[R, T]) Get() (T, error) {
-	checkGoroutine("Resource.Get", r.debugName)
-	st := r.state.Get()
-	if st.status == ResourceError {
-		return r.defaultValue, st.err
+	r.rt.checkGoroutine("Resource.Get", r.debugName)
+	if err := r.Error(); err != nil {
+		return r.defaultValue, err
 	}
-	if !st.hasVal {
-		return r.defaultValue, nil
-	}
-	return st.value, nil
+	return r.Value(), nil
 }
 
 func (r *resourceImpl[R, T]) Status() ResourceStatus {
-	checkGoroutine("Resource.Status", r.debugName)
+	rt := r.rt
+	rt.checkGoroutine("Resource.Status", r.debugName)
 	if r.statusComp == nil {
-		r.statusComp = NewComputed(func() ResourceStatus {
+		r.statusComp = rt.NewComputed(func() ResourceStatus {
 			return r.state.Get().status
 		})
 	}
@@ -508,9 +529,10 @@ func (r *resourceImpl[R, T]) Status() ResourceStatus {
 }
 
 func (r *resourceImpl[R, T]) IsLoading() bool {
-	checkGoroutine("Resource.IsLoading", r.debugName)
+	rt := r.rt
+	rt.checkGoroutine("Resource.IsLoading", r.debugName)
 	if r.isLoadingComp == nil {
-		r.isLoadingComp = NewComputed(func() bool {
+		r.isLoadingComp = rt.NewComputed(func() bool {
 			s := r.state.Get().status
 			return s == ResourceLoading || s == ResourceReloading
 		})
@@ -519,9 +541,10 @@ func (r *resourceImpl[R, T]) IsLoading() bool {
 }
 
 func (r *resourceImpl[R, T]) Error() error {
-	checkGoroutine("Resource.Error", r.debugName)
+	rt := r.rt
+	rt.checkGoroutine("Resource.Error", r.debugName)
 	if r.errComp == nil {
-		r.errComp = NewComputed(func() error {
+		r.errComp = rt.NewComputed(func() error {
 			st := r.state.Get()
 			if st.status == ResourceError {
 				return st.err
@@ -533,9 +556,10 @@ func (r *resourceImpl[R, T]) Error() error {
 }
 
 func (r *resourceImpl[R, T]) HasValue() bool {
-	checkGoroutine("Resource.HasValue", r.debugName)
+	rt := r.rt
+	rt.checkGoroutine("Resource.HasValue", r.debugName)
 	if r.hasValueComp == nil {
-		r.hasValueComp = NewComputed(func() bool {
+		r.hasValueComp = rt.NewComputed(func() bool {
 			st := r.state.Get()
 			if st.status == ResourceError {
 				return false
@@ -547,21 +571,22 @@ func (r *resourceImpl[R, T]) HasValue() bool {
 }
 
 func (r *resourceImpl[R, T]) Set(value T) {
-	enterGoroutine("Resource.Set", r.debugName)
-	defer leaveGoroutine()
+	rt := r.rt
+	rt.enterGoroutine("Resource.Set", r.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	if r.destroyed {
 		return
 	}
-	st := Untrack(r.state.Get)
+	st := rt.Untrack(r.state.Get)
 	if st.status == ResourceLocal && st.hasVal {
 		isEq := false
 		if r.equal != nil {
 			isEq = func() bool {
-				prevConsumer, prevWatch := pauseReactiveContext()
-				defer resumeReactiveContext(prevConsumer, prevWatch)
+				prevConsumer, prevWatch := rt.pauseReactiveContext()
+				defer rt.resumeReactiveContext(prevConsumer, prevWatch)
 				return r.equal(st.value, value)
 			}()
 		} else if r.comparableVal {
@@ -590,15 +615,16 @@ func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 	if updater == nil {
 		panic("signals: Resource.Update updater cannot be nil")
 	}
-	enterGoroutine("Resource.Update", r.debugName)
-	defer leaveGoroutine()
+	rt := r.rt
+	rt.enterGoroutine("Resource.Update", r.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	if r.destroyed {
 		return
 	}
-	st := Untrack(r.state.Get)
+	st := rt.Untrack(r.state.Get)
 	if st.status == ResourceError {
 		panic(&ResourceValueError{Err: st.err})
 	}
@@ -610,15 +636,16 @@ func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 }
 
 func (r *resourceImpl[R, T]) Reload() bool {
-	enterGoroutine("Resource.Reload", r.debugName)
-	defer leaveGoroutine()
+	rt := r.rt
+	rt.enterGoroutine("Resource.Reload", r.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	rt.assertWritesAllowed()
 
 	if r.destroyed {
 		return false
 	}
-	st := Untrack(r.state.Get)
+	st := rt.Untrack(r.state.Get)
 	if !st.req.hasParams || st.req.paramErr != nil || st.status == ResourceIdle || st.status == ResourceLoading || st.status == ResourceReloading {
 		return false
 	}
@@ -630,27 +657,51 @@ func (r *resourceImpl[R, T]) Reload() bool {
 }
 
 func (r *resourceImpl[R, T]) Destroy() {
-	enterGoroutine("Resource.Destroy", r.debugName)
-	defer leaveGoroutine()
+	rt := r.rt
+	rt.enterGoroutine("Resource.Destroy", r.debugName)
+	defer rt.leaveGoroutine()
 
-	assertWritesAllowed()
+	if rt.inNotificationPhase {
+		panic("signals: cannot call Resource.Destroy during notification phase")
+	}
+	if rt.inComputedDepth > 0 {
+		panic("signals: cannot call Resource.Destroy within a computed derivation")
+	}
 
 	if r.destroyed {
 		return
 	}
+
+	prevConsumer, prevWatch := rt.pauseReactiveContext()
+	defer rt.resumeReactiveContext(prevConsumer, prevWatch)
+
 	r.destroyed = true
 	r.abortInProgress()
 	r.loader = nil
+	r.paramsFn = nil
 	if r.effectRef != nil {
 		r.effectRef.Destroy()
 		r.effectRef = nil
 	}
-	r.nextReqSeq++
-	r.state.Set(resourceState[R, T]{
-		reqID:          r.nextReqSeq,
-		status:         ResourceIdle,
-		previousStatus: ResourceIdle,
-		value:          r.defaultValue,
-		hasVal:         false,
-	})
+	if r.paramsComp != nil {
+		consumerDestroy(&r.paramsComp.consumerNode)
+		r.paramsComp.value = paramPair[R]{}
+		r.paramsComp.err = nil
+		r.paramsComp.computation = nil
+		r.paramsComp = nil
+	}
+
+	// Reset extReq to an empty opt-out request and pull state + lazy projections so no resolved T,
+	// request R, or error remains pinned on internal nodes if the caller retains *Resource[T].
+	r.extReq.Set(wrappedReq[R]{})
+	_ = rt.Untrack(r.state.Get)
+	if r.valueComp != nil {
+		func() {
+			defer func() { _ = recover() }()
+			_ = rt.Untrack(r.valueComp.Get)
+		}()
+	}
+	if r.errComp != nil {
+		_ = rt.Untrack(r.errComp.Get)
+	}
 }

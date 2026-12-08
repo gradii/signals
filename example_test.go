@@ -8,8 +8,30 @@ import (
 	"github.com/gradii/signals"
 )
 
-func ExampleNewSignal() {
-	count := signals.NewSignal(1)
+func ExampleNewRuntime() {
+	rt := signals.NewRuntime()
+	rt.BindGoroutine()
+	defer rt.UnbindGoroutine()
+
+	count := rt.NewSignal(1)
+	double := rt.NewComputed(func() int {
+		return count.Get() * 2
+	})
+
+	ref := rt.Effect(func() {
+		fmt.Println("double =", double.Get())
+	})
+	defer ref.Destroy()
+
+	count.Set(5)
+	// Output:
+	// double = 2
+	// double = 10
+}
+
+func ExampleRuntime_NewSignal() {
+	rt := signals.NewRuntime()
+	count := rt.NewSignal(1)
 	readonly := count.AsReadonly()
 
 	fmt.Println(readonly.Get())
@@ -21,11 +43,12 @@ func ExampleNewSignal() {
 	// 15
 }
 
-func ExampleNewComputed() {
-	firstName := signals.NewSignal("Ada")
-	lastName := signals.NewSignal("Lovelace")
+func ExampleRuntime_NewComputed() {
+	rt := signals.NewRuntime()
+	firstName := rt.NewSignal("Ada")
+	lastName := rt.NewSignal("Lovelace")
 
-	fullName := signals.NewComputed(func() string {
+	fullName := rt.NewComputed(func() string {
 		return firstName.Get() + " " + lastName.Get()
 	})
 
@@ -38,10 +61,11 @@ func ExampleNewComputed() {
 	// Grace Hopper
 }
 
-func ExampleNewLinkedSignalWithPrev() {
-	options := signals.NewSignal([]string{"low", "medium", "high"})
+func ExampleRuntime_NewLinkedSignalWithPrev() {
+	rt := signals.NewRuntime()
+	options := rt.NewSignal([]string{"low", "medium", "high"})
 
-	selected := signals.NewLinkedSignalWithPrev(
+	selected := rt.NewLinkedSignalWithPrev(
 		options.Get,
 		func(opts []string, prev *signals.LinkedPrevious[[]string, string]) string {
 			if prev != nil && slices.Contains(opts, prev.Value) {
@@ -69,16 +93,17 @@ func ExampleNewLinkedSignalWithPrev() {
 	// auto
 }
 
-func ExampleEffect() {
-	destroyRef := signals.NewDestroyRef()
+func ExampleRuntime_Effect() {
+	rt := signals.NewRuntime()
+	destroyRef := rt.NewDestroyRef()
 	defer destroyRef.Destroy()
 
-	step := signals.NewSignal(1)
+	step := rt.NewSignal(1)
 
-	signals.Effect(func() {
+	rt.Effect(func() {
 		v := step.Get()
 		fmt.Printf("run: %d\n", v)
-		signals.OnCleanup(func() {
+		rt.OnCleanup(func() {
 			fmt.Printf("cleanup: %d\n", v)
 		})
 	}, signals.EffectOptions{DestroyRef: destroyRef})
@@ -91,16 +116,17 @@ func ExampleEffect() {
 	// cleanup: 2
 }
 
-func ExampleBatch() {
-	a := signals.NewSignal(1)
-	b := signals.NewSignal(10)
+func ExampleRuntime_Batch() {
+	rt := signals.NewRuntime()
+	a := rt.NewSignal(1)
+	b := rt.NewSignal(10)
 
-	ref := signals.Effect(func() {
+	ref := rt.Effect(func() {
 		fmt.Println("sum =", a.Get()+b.Get())
 	})
 	defer ref.Destroy()
 
-	signals.Batch(func() {
+	rt.Batch(func() {
 		a.Set(2)
 		b.Set(20)
 	})
@@ -109,12 +135,13 @@ func ExampleBatch() {
 	// sum = 22
 }
 
-func ExampleUntrack() {
-	tracked := signals.NewSignal(2)
-	factor := signals.NewSignal(10)
+func ExampleRuntime_Untrack() {
+	rt := signals.NewRuntime()
+	tracked := rt.NewSignal(2)
+	factor := rt.NewSignal(10)
 
-	product := signals.NewComputed(func() int {
-		return tracked.Get() * signals.Untrack(factor.Get)
+	product := rt.NewComputed(func() int {
+		return tracked.Get() * rt.Untrack(factor.Get)
 	})
 
 	fmt.Println(product.Get())
@@ -128,18 +155,19 @@ func ExampleUntrack() {
 	// 300
 }
 
-func ExampleScheduleAsync() {
+func ExampleRuntime_ScheduleAsync() {
 	wake := make(chan struct{}, 1)
-	prev := signals.SetScheduler(func(_ func()) {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
+	rt := signals.NewRuntime(signals.RuntimeOptions{
+		Scheduler: func(_ func()) {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		},
 	})
-	defer signals.SetScheduler(prev)
 
-	status := signals.NewSignal("idle")
-	ref := signals.Effect(func() {
+	status := rt.NewSignal("idle")
+	ref := rt.Effect(func() {
 		fmt.Println("status:", status.Get())
 	})
 	defer ref.Destroy()
@@ -147,32 +175,33 @@ func ExampleScheduleAsync() {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		// Safe from any background goroutine: enqueues mutation for main-goroutine Flush().
-		signals.ScheduleAsync(func() {
+		// Safe from any background goroutine: enqueues mutation for rt's owning goroutine Flush().
+		rt.ScheduleAsync(func() {
 			status.Set("completed")
 		})
 	}()
 
 	<-done
 	<-wake
-	signals.Flush()
+	rt.Flush()
 	// Output:
 	// status: idle
 	// status: completed
 }
 
-func ExampleNewResource() {
+func ExampleRuntime_NewResource() {
 	wake := make(chan struct{}, 1)
-	prev := signals.SetScheduler(func(_ func()) {
-		select {
-		case wake <- struct{}{}:
-		default:
-		}
+	rt := signals.NewRuntime(signals.RuntimeOptions{
+		Scheduler: func(_ func()) {
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		},
 	})
-	defer signals.SetScheduler(prev)
 
-	userID := signals.NewSignal(7)
-	user := signals.NewResource(
+	userID := rt.NewSignal(7)
+	user := rt.NewResource(
 		userID.Get,
 		func(ctx context.Context, id int) (string, error) {
 			return fmt.Sprintf("User#%d", id), nil
@@ -184,7 +213,7 @@ func ExampleNewResource() {
 	fmt.Println(user.Status(), user.Value())
 	for user.IsLoading() {
 		<-wake
-		signals.Flush()
+		rt.Flush()
 	}
 	fmt.Println(user.Status(), user.Value())
 	// Output:

@@ -12,14 +12,16 @@ import (
 // Ported from Angular packages/core/test/signals/signal_spec.ts + steady-state 0-alloc Vec3 pipeline tests.
 func TestSignals(t *testing.T) {
 	t.Run("should be a getter which reflects the set value", func(t *testing.T) {
-		state := NewSignal(false)
+		rt := NewRuntime()
+		state := rt.NewSignal(false)
 		assert.False(t, state.Get())
 		state.Set(true)
 		assert.True(t, state.Get())
 	})
 
 	t.Run("should accept update function to set new value based on the previous one", func(t *testing.T) {
-		counter := NewSignal(0)
+		rt := NewRuntime()
+		counter := rt.NewSignal(0)
 		assert.Equal(t, 0, counter.Get())
 
 		counter.Update(func(c int) int { return c + 1 })
@@ -27,7 +29,8 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("should not update signal when new value is equal to the previous one", func(t *testing.T) {
-		state := NewSignal("aaa", SignalOptions[string]{
+		rt := NewRuntime()
+		state := rt.NewSignal("aaa", SignalOptions[string]{
 			Equal: func(a, b string) bool { return len(a) == len(b) },
 		})
 		assert.Equal(t, "aaa", state.Get())
@@ -43,10 +46,11 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("should not propagate change when the new signal value is equal to the previous one", func(t *testing.T) {
-		state := NewSignal("aaa", SignalOptions[string]{
+		rt := NewRuntime()
+		state := rt.NewSignal("aaa", SignalOptions[string]{
 			Equal: func(a, b string) bool { return len(a) == len(b) },
 		})
-		upper := NewComputed(func() string { return strings.ToUpper(state.Get()) })
+		upper := rt.NewComputed(func() string { return strings.ToUpper(state.Get()) })
 
 		assert.Equal(t, "AAA", upper.Get())
 
@@ -61,12 +65,13 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("should consider objects non-equal with custom reference-like false Equal", func(t *testing.T) {
+		rt := NewRuntime()
 		type box struct{ v int }
-		state := NewSignal(box{1}, SignalOptions[box]{
+		state := rt.NewSignal(box{1}, SignalOptions[box]{
 			Equal: func(_, _ box) bool { return false },
 		})
 		computeCount := 0
-		derived := NewComputed(func() string {
+		derived := rt.NewComputed(func() string {
 			computeCount++
 			return fmt.Sprintf("%d:%d", state.Get().v, computeCount)
 		})
@@ -78,7 +83,8 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("should allow converting writable signals to their readonly counterpart", func(t *testing.T) {
-		counter := NewSignal(0)
+		rt := NewRuntime()
+		counter := rt.NewSignal(0)
 		readOnly := counter.AsReadonly()
 
 		assert.Equal(t, 0, readOnly.Get())
@@ -88,23 +94,25 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("should format String() with and without DebugName", func(t *testing.T) {
-		s1 := NewSignal(false)
+		rt := NewRuntime()
+		s1 := rt.NewSignal(false)
 		assert.Equal(t, "[Signal: false]", s1.String())
 
-		s2 := NewSignal(false, SignalOptions[bool]{DebugName: "state"})
+		s2 := rt.NewSignal(false, SignalOptions[bool]{DebugName: "state"})
 		assert.Equal(t, "state", s2.debugName)
 		assert.Equal(t, "[Signal (state): false]", s2.String())
 		assert.Equal(t, "[Signal (state): false]", s2.AsReadonly().String())
 	})
 
 	t.Run("epoch fast-path skips polling non-live computeds when no signals have been written", func(t *testing.T) {
-		source := NewSignal(0)
+		rt := NewRuntime()
+		source := rt.NewSignal(0)
 		evenCalls := 0
-		even := NewComputed(func() bool {
+		even := rt.NewComputed(func() bool {
 			evenCalls++
 			return source.Get()%2 == 0
 		})
-		indirection := NewComputed(func() bool { return even.Get() })
+		indirection := rt.NewComputed(func() bool { return even.Get() })
 
 		assert.True(t, indirection.Get())
 		assert.Equal(t, 1, evenCalls)
@@ -115,20 +123,21 @@ func TestSignals(t *testing.T) {
 		assert.Equal(t, 1, evenCalls)
 
 		// Now write to another signal so epoch advances -> indirection polls and sees version change.
-		other := NewSignal(0)
+		other := rt.NewSignal(0)
 		other.Set(1)
 		assert.True(t, indirection.Get())
 		assert.Equal(t, 2, evenCalls)
 	})
 
 	t.Run("struct and array containing interface with uncomparable slice payload do not panic", func(t *testing.T) {
+		rt := NewRuntime()
 		type Box struct {
 			Label string
 			Data  any
 		}
-		s := NewSignal(Box{Label: "init", Data: []int{1, 2}})
+		s := rt.NewSignal(Box{Label: "init", Data: []int{1, 2}})
 		updates := 0
-		c := NewComputed(func() [2]any {
+		c := rt.NewComputed(func() [2]any {
 			updates++
 			b := s.Get()
 			return [2]any{b.Label, b.Data}
@@ -148,17 +157,18 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("steady-state Vec3 Signal -> Computed -> Effect pipeline allocates 0 B/op and 0 allocs/op", func(t *testing.T) {
+		rt := NewRuntime()
 		type Vec3 struct {
 			X, Y, Z float64
 		}
 
-		pos := NewSignal(Vec3{1, 2, 3})
-		scaled := NewComputed(func() Vec3 {
+		pos := rt.NewSignal(Vec3{1, 2, 3})
+		scaled := rt.NewComputed(func() Vec3 {
 			p := pos.Get()
 			return Vec3{p.X * 2, p.Y * 2, p.Z * 2}
 		})
 		var rendered Vec3
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			rendered = scaled.Get()
 		})
 		defer ref.Destroy()
@@ -178,16 +188,17 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("treats float32 and float64 NaN (including defined float types and boxed any) as equal to NaN", func(t *testing.T) {
+		rt := NewRuntime()
 		type Celsius float64
 		type Float32Alias float32
 
-		f64 := NewSignal(math.NaN())
-		f32 := NewSignal(float32(math.NaN()))
-		cel := NewSignal(Celsius(math.NaN()))
-		f32Alias := NewSignal(Float32Alias(math.NaN()))
-		boxed := NewSignal[any](Celsius(math.NaN()))
+		f64 := rt.NewSignal(math.NaN())
+		f32 := rt.NewSignal(float32(math.NaN()))
+		cel := rt.NewSignal(Celsius(math.NaN()))
+		f32Alias := rt.NewSignal(Float32Alias(math.NaN()))
+		boxed := rt.NewSignal[any](Celsius(math.NaN()))
 		runs := 0
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			_ = f64.Get()
 			_ = f32.Get()
 			_ = cel.Get()
@@ -213,22 +224,23 @@ func TestSignals(t *testing.T) {
 	})
 
 	t.Run("custom EqualFn is isolated while Update untracks self-read yet tracks external signals (aligned with Angular)", func(t *testing.T) {
-		tol := NewSignal(5)
-		delta := NewSignal(1)
-		s := NewSignal(10, SignalOptions[int]{
+		rt := NewRuntime()
+		tol := rt.NewSignal(5)
+		delta := rt.NewSignal(1)
+		s := rt.NewSignal(10, SignalOptions[int]{
 			Equal: func(a, b int) bool {
 				_ = tol.Get()
-				assert.Panics(t, func() { OnCleanup(func() {}) })
+				assert.Panics(t, func() { rt.OnCleanup(func() {}) })
 				return a == b
 			},
 		})
 
 		effectRuns := 0
 		cleanups := 0
-		ref := Effect(func() {
+		ref := rt.Effect(func() {
 			effectRuns++
 			s.Update(func(cur int) int {
-				OnCleanup(func() { cleanups++ })
+				rt.OnCleanup(func() { cleanups++ })
 				return cur + delta.Get()
 			})
 		})
@@ -255,17 +267,18 @@ func TestSignals(t *testing.T) {
 }
 
 func BenchmarkZeroAllocVec3Pipeline(b *testing.B) {
+	rt := NewRuntime()
 	type Vec3 struct {
 		X, Y, Z float64
 	}
 
-	pos := NewSignal(Vec3{1, 2, 3})
-	scaled := NewComputed(func() Vec3 {
+	pos := rt.NewSignal(Vec3{1, 2, 3})
+	scaled := rt.NewComputed(func() Vec3 {
 		p := pos.Get()
 		return Vec3{p.X * 2, p.Y * 2, p.Z * 2}
 	})
 	var sink Vec3
-	ref := Effect(func() {
+	ref := rt.Effect(func() {
 		sink = scaled.Get()
 	})
 	defer ref.Destroy()
@@ -281,8 +294,9 @@ func BenchmarkZeroAllocVec3Pipeline(b *testing.B) {
 }
 
 func BenchmarkSignalSetAndComputedGet(b *testing.B) {
-	s := NewSignal(0)
-	c := NewComputed(func() int { return s.Get() * 2 })
+	rt := NewRuntime()
+	s := rt.NewSignal(0)
+	c := rt.NewComputed(func() int { return s.Get() * 2 })
 	_ = c.Get()
 
 	b.ReportAllocs()
@@ -294,10 +308,11 @@ func BenchmarkSignalSetAndComputedGet(b *testing.B) {
 }
 
 func BenchmarkCleanComputedGet(b *testing.B) {
-	s := NewSignal(21)
-	c := NewComputed(func() int { return s.Get() * 2 })
+	rt := NewRuntime()
+	s := rt.NewSignal(21)
+	c := rt.NewComputed(func() int { return s.Get() * 2 })
 	var sink int
-	ref := Effect(func() {
+	ref := rt.Effect(func() {
 		sink = c.Get()
 	})
 	defer ref.Destroy()

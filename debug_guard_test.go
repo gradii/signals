@@ -18,10 +18,11 @@ func TestDebugCrossGoroutineGuard(t *testing.T) {
 	}
 
 	t.Run("BindGoroutine forbids direct Get, direct Set, and direct Flush from another goroutine while allowing ScheduleAsync", func(t *testing.T) {
-		BindGoroutine()
-		defer UnbindGoroutine()
+		rt := NewRuntime()
+		rt.BindGoroutine()
+		defer rt.UnbindGoroutine()
 
-		hp := NewSignal(100, SignalOptions[int]{DebugName: "playerHP"})
+		hp := rt.NewSignal(100, SignalOptions[int]{DebugName: "playerHP"})
 
 		// 1. Illegal direct Get() from another goroutine
 		var readErr any
@@ -56,7 +57,7 @@ func TestDebugCrossGoroutineGuard(t *testing.T) {
 		go func() {
 			defer close(doneFlush)
 			defer func() { flushErr = recover() }()
-			Flush()
+			rt.Flush()
 		}()
 		<-doneFlush
 		_, ok = flushErr.(*CrossGoroutineError)
@@ -66,29 +67,30 @@ func TestDebugCrossGoroutineGuard(t *testing.T) {
 		doneAsync := make(chan struct{})
 		go func() {
 			defer close(doneAsync)
-			ScheduleAsync(func() {
+			rt.ScheduleAsync(func() {
 				hp.Set(250)
 			})
 		}()
 		<-doneAsync
-		Flush()
+		rt.Flush()
 		assert.Equal(t, 250, hp.Get())
 	})
 
 	t.Run("panics with CrossGoroutineError when Resource background loader reads or writes any Signal", func(t *testing.T) {
 		wakeCh := make(chan struct{}, 1)
-		prev := SetScheduler(func(_ func()) {
-			select {
-			case wakeCh <- struct{}{}:
-			default:
-			}
+		rt := NewRuntime(RuntimeOptions{
+			Scheduler: func(_ func()) {
+				select {
+				case wakeCh <- struct{}{}:
+				default:
+				}
+			},
 		})
-		defer SetScheduler(prev)
 
-		illegalTarget := NewSignal(0, SignalOptions[int]{DebugName: "globalScore"})
-		param := NewSignal(1)
+		illegalTarget := rt.NewSignal(0, SignalOptions[int]{DebugName: "globalScore"})
+		param := rt.NewSignal(1)
 
-		res := NewResource(
+		res := rt.NewResource(
 			param.Get,
 			func(ctx context.Context, p int) (int, error) {
 				// Illegal direct read/write inside background Resource loader!
@@ -107,7 +109,7 @@ func TestDebugCrossGoroutineGuard(t *testing.T) {
 		var caught any
 		func() {
 			defer func() { caught = recover() }()
-			Flush()
+			rt.Flush()
 		}()
 
 		crossErr, ok := caught.(*CrossGoroutineError)
@@ -115,5 +117,37 @@ func TestDebugCrossGoroutineGuard(t *testing.T) {
 		assert.True(t, crossErr.InLoader)
 		assert.Equal(t, "globalScore", crossErr.DebugName)
 		assert.Contains(t, crossErr.Error(), "Resource background loader")
+	})
+
+	t.Run("BindGoroutine and UnbindGoroutine reject cross-goroutine hijacking or unbinding", func(t *testing.T) {
+		rt := NewRuntime()
+		rt.BindGoroutine()
+		defer rt.UnbindGoroutine()
+
+		s := rt.NewSignal(1, SignalOptions[int]{DebugName: "ownedSig"})
+
+		var bindPanic, unbindPanic any
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			func() {
+				defer func() { bindPanic = recover() }()
+				rt.BindGoroutine()
+			}()
+			func() {
+				defer func() { unbindPanic = recover() }()
+				rt.UnbindGoroutine()
+			}()
+		}()
+		<-done
+
+		_, okBind := bindPanic.(*CrossGoroutineError)
+		require.True(t, okBind, "expected *CrossGoroutineError on cross-goroutine BindGoroutine, got %T", bindPanic)
+		_, okUnbind := unbindPanic.(*CrossGoroutineError)
+		require.True(t, okUnbind, "expected *CrossGoroutineError on cross-goroutine UnbindGoroutine, got %T", unbindPanic)
+
+		// Original owner goroutine still owns rt without corruption.
+		s.Set(2)
+		assert.Equal(t, 2, s.Get())
 	})
 }
