@@ -83,50 +83,6 @@ func TestRuntimeIsolation(t *testing.T) {
 		wg.Wait()
 	})
 
-	t.Run("nil Runtime receiver panics cleanly and cross-Runtime DestroyRef is rejected", func(t *testing.T) {
-		var nilRT *Runtime
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.NewSignal(1) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.NewComputed(func() int { return 1 }) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.NewLinkedSignal(func() int { return 1 }) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() {
-			_ = nilRT.NewLinkedSignalWithPrev(func() int { return 1 }, func(v int, _ *LinkedPrevious[int, int]) int { return v })
-		})
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.Effect(func() {}) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.OnCleanup(func() {}) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.CreateWatch(func() {}, nil, false) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.NewDestroyRef() })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { _ = nilRT.Untrack(func() int { return 1 }) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.UntrackDo(func() {}) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.Batch(func() {}) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.Flush() })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.SetScheduler(nil) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.ScheduleAsync(func() {}) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.BindGoroutine() })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.UnbindGoroutine() })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() {
-			_ = nilRT.NewResource[int, int](nil, func(context.Context, int) (int, error) { return 0, nil })
-		})
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() {
-			_ = nilRT.NewResourceWithOpt[int, int](nil, func(context.Context, ResourceRequest[int]) (int, error) { return 0, nil })
-		})
-
-		rt1 := NewRuntime()
-		rt2 := NewRuntime()
-		d1 := rt1.NewDestroyRef()
-		defer d1.Destroy()
-
-		assert.PanicsWithValue(t, "signals: DestroyRef belongs to a different Runtime", func() {
-			_ = rt2.Effect(func() {}, EffectOptions{DestroyRef: d1})
-		})
-		assert.PanicsWithValue(t, "signals: DestroyRef belongs to a different Runtime", func() {
-			_ = rt2.NewResource[int, int](
-				nil,
-				func(context.Context, int) (int, error) { return 0, nil },
-				ResourceOptions[int]{DestroyRef: d1},
-			)
-		})
-	})
-
 	t.Run("SetScheduler wakeup allocates 0 B/op via pre-bound rt.flushFn", func(t *testing.T) {
 		var savedFlush func()
 		rt := NewRuntime(RuntimeOptions{

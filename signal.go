@@ -1,55 +1,28 @@
+//go:build !race && !sigdebug
+
 package signals
 
 import "fmt"
 
-// SignalOptions configures optional equality comparison and debug label for Signal or Computed.
-type SignalOptions[T any] struct {
-	Equal     EqualFn[T]
-	DebugName string
-}
+// 1:1 Go port of Angular's packages/core/primitives/signals/src/signal.ts
+// and packages/core/src/render3/reactivity/signal.ts (production ngDevMode = false).
 
-type signalReader[T any] interface {
-	Get() T
-	String() string
-}
-
-// ReadonlySignal is a zero-allocation read-only value projection of a writable Signal or LinkedSignal.
-type ReadonlySignal[T any] struct {
-	reader signalReader[T]
-}
-
-// Get returns the current value of the underlying signal, tracking the dependency if within a reactive context.
-func (r ReadonlySignal[T]) Get() T {
-	return r.reader.Get()
-}
-
-// String formats the current signal value and optional DebugName.
-func (r ReadonlySignal[T]) String() string {
-	if r.reader == nil {
-		return "[ReadonlySignal: <nil>]"
-	}
-	return r.reader.String()
-}
-
-// Signal is a single-goroutine writable reactive value bound to a Runtime (72 bytes for int, 1 heap allocation).
+// Signal is a writable reactive primitive holding a typed value T on a specific Runtime.
 type Signal[T any] struct {
 	producerNode
 	value T
 	equal EqualFn[T]
 }
 
-// NewSignal creates a writable Signal bound to rt and initialized to initial.
+// NewSignal creates a writable reactive Signal bound to rt with the given initial value.
 func (rt *Runtime) NewSignal[T any](initial T, options ...SignalOptions[T]) *Signal[T] {
-	rt.mustNotBeNil()
 	var opts SignalOptions[T]
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	rt.checkGoroutine("Runtime.NewSignal", opts.DebugName)
-
-	flags := flagNone
-	if opts.Equal == nil && isStrictlyComparableType[T]() {
-		flags = flagComparable
+	var flags nodeFlags
+	if opts.Equal == nil {
+		flags = typeComparabilityFlags[T]()
 	}
 	s := &Signal[T]{
 		value: initial,
@@ -59,67 +32,69 @@ func (rt *Runtime) NewSignal[T any](initial T, options ...SignalOptions[T]) *Sig
 	return s
 }
 
-// Get returns the current value of the signal and records a dependency if read inside a reactive consumer on the same Runtime.
+// Get reads the current value and records a dependency on this Signal's Runtime active consumer
+// (1:1 with Angular's signalGetFn).
 func (s *Signal[T]) Get() T {
-	s.rt.checkGoroutine("Signal.Get", s.debugName)
 	producerAccessed(&s.producerNode)
 	return s.value
 }
 
-// Set updates the signal value and notifies live dependents if the new value differs according to Equal.
+// Set updates the signal's value if it differs from the current value according to EqualFn,
+// marks live dependents dirty, and flushes pending effects unless inside Batch or a custom SetScheduler
+// (1:1 with Angular's signalSetFn + signalValueChanged).
 func (s *Signal[T]) Set(newValue T) {
 	rt := s.rt
-	rt.enterGoroutine("Signal.Set", s.debugName)
-	defer rt.leaveGoroutine()
-
-	rt.assertWritesAllowed()
-
-	if evalNodeEqual(&s.producerNode, s.equal, s.value, newValue) {
-		return
+	if !rt.producerUpdatesAllowed() {
+		rt.throwInvalidWriteToSignalError()
 	}
 
-	s.value = newValue
-	s.version++
-	rt.producerIncrementEpoch()
-	producerNotifyConsumers(&s.producerNode)
-	rt.flushIfUnscheduled()
+	if !evalNodeEqual(&s.producerNode, s.equal, s.value, newValue) {
+		s.value = newValue
+		s.version++
+		rt.producerIncrementEpoch()
+		producerNotifyConsumers(&s.producerNode)
+		rt.flushIfUnscheduled()
+	}
 }
 
-// Update computes and sets a new value from the current value without tracking the self-read.
+// Update computes and sets the next value from the current value without tracking the self-read of s,
+// while still tracking any other signals read inside updater (1:1 with Angular's signalUpdateFn).
 func (s *Signal[T]) Update(updater func(current T) T) {
-	if updater == nil {
-		panic("signals: Signal.Update updater cannot be nil")
+	if !s.rt.producerUpdatesAllowed() {
+		s.rt.throwInvalidWriteToSignalError()
 	}
-	rt := s.rt
-	rt.enterGoroutine("Signal.Update", s.debugName)
-	defer rt.leaveGoroutine()
-
-	rt.assertWritesAllowed()
-
 	s.Set(updater(s.value))
 }
 
-// AsReadonly returns a zero-allocation read-only view of this Signal.
+// AsReadonly returns a zero-allocation read-only view of this Signal (1:1 with Angular's signalAsReadonlyFn).
 func (s *Signal[T]) AsReadonly() ReadonlySignal[T] {
-	s.rt.checkGoroutine("Signal.AsReadonly", s.debugName)
-	return ReadonlySignal[T]{reader: s}
+	return ReadonlySignal[T]{src: readonlySignalView[T]{s: s}}
 }
 
-// String formats the current signal value and optional DebugName.
+// String formats the signal's current value without recording a reactive dependency.
 func (s *Signal[T]) String() string {
 	if s == nil || s.rt == nil {
 		return "[Signal: <nil>]"
 	}
-	rt := s.rt
-	rt.enterGoroutine("Signal.String", s.debugName)
-	defer rt.leaveGoroutine()
-	if rt.inNotificationPhase {
-		panic("signals: cannot read signals during notification phase")
-	}
-	prevConsumer, prevWatch := rt.pauseReactiveContext()
-	defer rt.resumeReactiveContext(prevConsumer, prevWatch)
+	prev := s.rt.setActiveConsumer(nil)
+	defer s.rt.setActiveConsumer(prev)
 	if s.debugName != "" {
 		return fmt.Sprintf("[Signal (%s): %v]", s.debugName, s.value)
 	}
 	return fmt.Sprintf("[Signal: %v]", s.value)
+}
+
+type readonlySignalView[T any] struct {
+	s *Signal[T]
+}
+
+func (v readonlySignalView[T]) Get() T {
+	return v.s.Get()
+}
+
+func (v readonlySignalView[T]) String() string {
+	if v.s == nil || v.s.rt == nil {
+		return "[ReadonlySignal: <nil>]"
+	}
+	return v.s.String()
 }

@@ -380,7 +380,6 @@ func TestLinkedSignal(t *testing.T) {
 			func() int { return base.Get() },
 			LinkedSignalOptions[int]{
 				Set: func(v int, rawSet func(int)) {
-					assert.Panics(t, func() { rt.OnCleanup(func() {}) })
 					rawSet(v + offset.Get())
 				},
 			},

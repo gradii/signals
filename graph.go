@@ -1,27 +1,23 @@
+//go:build !race && !sigdebug
+
 package signals
 
 import "unsafe"
 
-type nodeFlags uint16
+// 1:1 Go port of Angular's packages/core/primitives/signals/src/graph.ts (production ngDevMode = false).
+
+type nodeFlags uint8
 
 const (
-	flagNone         nodeFlags = 0
-	flagDirty        nodeFlags = 1 << 0
-	flagDisposed     nodeFlags = 1 << 1
-	flagLive         nodeFlags = 1 << 2
-	flagUnset        nodeFlags = 1 << 3
-	flagAllowWrites  nodeFlags = 1 << 4
-	flagAlwaysLive   nodeFlags = 1 << 5
-	flagComparable   nodeFlags = 1 << 6
-	flagInQueue      nodeFlags = 1 << 7
-	flagRecomputing  nodeFlags = 1 << 8
-	flagIsConsumer   nodeFlags = 1 << 9
-	flagPolling      nodeFlags = 1 << 10
-	flagCycleErrored nodeFlags = 1 << 11
-	flagMustPoll       nodeFlags = 1 << 12
-	flagManualNotify   nodeFlags = 1 << 13
-	flagDefaultEffect  nodeFlags = 1 << 14
-	flagPrefixDiverged nodeFlags = 1 << 15
+	flagNone        nodeFlags = 0
+	flagDirty       nodeFlags = 1 << 0
+	flagDisposed    nodeFlags = 1 << 1
+	flagComparable  nodeFlags = 1 << 2
+	flagFloat       nodeFlags = 1 << 3
+	flagIsConsumer  nodeFlags = 1 << 4
+	flagRecomputing nodeFlags = 1 << 5
+	flagAlwaysLive  nodeFlags = 1 << 6
+	flagAllowWrites nodeFlags = 1 << 7
 )
 
 type valueState uint8
@@ -33,10 +29,7 @@ const (
 	stateErrored
 )
 
-const (
-	inlineLinkPoolSize = 2
-	cyclePanicMsg      = "signals: Detected cycle in computations."
-)
+const inlineLinkPoolSize = 2
 
 func (rt *Runtime) setActiveConsumer(next *consumerNode) *consumerNode {
 	prev := rt.activeConsumer
@@ -44,38 +37,18 @@ func (rt *Runtime) setActiveConsumer(next *consumerNode) *consumerNode {
 	return prev
 }
 
-// pauseReactiveContext clears both activeConsumer (dependency tracking) and executingWatch
-// (Runtime.OnCleanup scope). Unlike Untrack/UntrackDo—which intentionally keep executingWatch
-// active so rt.OnCleanup works inside rt.UntrackDo blocks within an Effect—node-level callbacks
-// (EqualFn, LinkedSignalOptions.Set, DestroyRef, SetScheduler, drainInbox, cleanups) must
-// disable both so they neither leak dependencies nor hijack a caller Effect's OnCleanup.
-func (rt *Runtime) pauseReactiveContext() (*consumerNode, *Watch) {
-	prevConsumer := rt.activeConsumer
-	prevWatch := rt.executingWatch
-	rt.activeConsumer = nil
-	rt.executingWatch = nil
-	return prevConsumer, prevWatch
-}
-
-func (rt *Runtime) resumeReactiveContext(prevConsumer *consumerNode, prevWatch *Watch) {
-	rt.executingWatch = prevWatch
-	rt.activeConsumer = prevConsumer
-}
-
 func (rt *Runtime) producerUpdatesAllowed() bool {
-	return rt.inComputedDepth == 0 && (rt.activeConsumer == nil || rt.activeConsumer.hasFlag(flagAllowWrites))
+	return !rt.inNotificationPhase && (rt.activeConsumer == nil || rt.activeConsumer.hasFlag(flagAllowWrites))
 }
 
-func (rt *Runtime) assertWritesAllowed() {
+func (rt *Runtime) throwInvalidWriteToSignalError() {
 	if rt.inNotificationPhase {
 		panic("signals: cannot write to signals during notification phase")
 	}
-	if rt.inComputedDepth > 0 {
-		panic("signals: cannot write to signals within a computed derivation")
-	}
-	if !rt.producerUpdatesAllowed() {
+	if rt.activeConsumer != nil && rt.activeConsumer.hasFlag(flagAlwaysLive) {
 		panic("signals: cannot write to signals within a read-only watch")
 	}
+	panic("signals: cannot write to signals within a computed derivation")
 }
 
 func (rt *Runtime) producerIncrementEpoch() {
@@ -87,12 +60,7 @@ type dependencyLink struct {
 	sub        *consumerNode
 	depVersion uint64
 
-	// Singly-linked forward dependency list owned by sub (producersHead .. producersTail),
-	// or free-list pointer when sitting in sub.freeLinks.
 	nextDep *dependencyLink
-
-	// Doubly-linked reverse live-consumer list on dep (consumersHead .. consumersTail).
-	// Populated ONLY while sub is Live so unreferenced Non-Live nodes and destroyed watchers are GC'd.
 	prevSub *dependencyLink
 	nextSub *dependencyLink
 }
@@ -116,11 +84,11 @@ type producerNode struct {
 	flags         nodeFlags
 	state         valueState
 	inlineUsed    uint8
-	_             uint32
+	wflags        uint8
+	lastTrackID   uint32
 }
 
-// consumerNode is the 200-byte downstream half of a reactive graph node (Computed, LinkedSignal, Watch/Effect).
-// producerNode MUST remain at offset 0 (enforced at compile time below).
+// consumerNode is the 200-byte downstream half of a reactive graph node.
 type consumerNode struct {
 	producerNode
 	lastCleanEpoch uint64
@@ -134,7 +102,6 @@ type consumerNode struct {
 	hooks consumerHooks
 }
 
-// Compile-time guarantee that consumerNode embeds producerNode at byte offset 0.
 const _ = -uint(unsafe.Offsetof(consumerNode{}.producerNode))
 
 func (p *producerNode) initProducer(rt *Runtime, debugName string, flags nodeFlags) {
@@ -143,18 +110,9 @@ func (p *producerNode) initProducer(rt *Runtime, debugName string, flags nodeFla
 	p.flags = flags
 }
 
-func (p *producerNode) hasFlag(f nodeFlags) bool {
-	return p.flags&f != 0
-}
-
-func (p *producerNode) addFlag(f nodeFlags) {
-	p.flags |= f
-}
-
-func (p *producerNode) removeFlag(f nodeFlags) {
-	p.flags &^= f
-}
-
+func (p *producerNode) hasFlag(f nodeFlags) bool    { return p.flags&f != 0 }
+func (p *producerNode) addFlag(f nodeFlags)         { p.flags |= f }
+func (p *producerNode) removeFlag(f nodeFlags)      { p.flags &^= f }
 func (p *producerNode) asConsumer() *consumerNode {
 	if p.flags&flagIsConsumer == 0 {
 		return nil
@@ -171,8 +129,12 @@ func (c *consumerNode) isLive() bool {
 	return c.flags&flagAlwaysLive != 0 || c.consumersHead != nil
 }
 
+func (c *consumerNode) mustRecompute() bool {
+	return c.state == stateUnset || c.state == stateComputing
+}
+
 func (c *consumerNode) markClean() {
-	c.removeFlag(flagDirty | flagMustPoll)
+	c.removeFlag(flagDirty)
 	c.lastCleanEpoch = c.rt.graphEpoch
 }
 
@@ -206,21 +168,30 @@ func (c *consumerNode) recycleLink(link *dependencyLink) {
 	c.freeLinks = link
 }
 
-func (rt *Runtime) consumerBeforeComputation(c *consumerNode) *consumerNode {
+func (rt *Runtime) consumerBeforeComputation(c *consumerNode) (*consumerNode, uint32) {
+	prevTrackID := rt.activeTrackID
 	if c != nil {
 		c.producersTail = nil
-		c.removeFlag(flagPrefixDiverged)
 		c.addFlag(flagRecomputing)
+		rt.nextTrackID++
+		if rt.nextTrackID == 0 {
+			rt.nextTrackID = 1
+			rt.trackIDWrapped = true
+		}
+		rt.activeTrackID = rt.nextTrackID
+	} else {
+		rt.activeTrackID = 0
 	}
-	return rt.setActiveConsumer(c)
+	return rt.setActiveConsumer(c), prevTrackID
 }
 
-func (rt *Runtime) consumerAfterComputation(c *consumerNode, prev *consumerNode) {
+func (rt *Runtime) consumerAfterComputation(c *consumerNode, prev *consumerNode, prevTrackID uint32) {
+	rt.activeTrackID = prevTrackID
 	rt.setActiveConsumer(prev)
 	if c == nil {
 		return
 	}
-	c.removeFlag(flagRecomputing | flagPrefixDiverged)
+	c.removeFlag(flagRecomputing)
 
 	tail := c.producersTail
 	var toRemove *dependencyLink
@@ -285,6 +256,32 @@ func producerAccessed(p *producerNode) {
 		return
 	}
 
+	trackID := rt.activeTrackID
+	if prevLink != nil {
+		alreadyTracked := false
+		if !rt.trackIDWrapped && p.lastTrackID == trackID {
+			alreadyTracked = true
+		} else if rt.trackIDWrapped || p.lastTrackID > trackID {
+			alreadyTracked = consumerHasPrefixDep(consumer, prevLink, p)
+			if alreadyTracked {
+				p.lastTrackID = trackID
+			}
+		}
+		if alreadyTracked {
+			if consumer.hasFlag(flagRecomputing) {
+				if next := prevLink.nextDep; next != nil && next.dep == p {
+					prevLink.nextDep = next.nextDep
+					if next.isInLive() {
+						producerRemoveLiveConsumerLink(next)
+					}
+					consumer.recycleLink(next)
+				}
+			}
+			return
+		}
+	}
+	p.lastTrackID = trackID
+
 	var nextLink *dependencyLink
 	if consumer.hasFlag(flagRecomputing) {
 		if prevLink != nil {
@@ -293,27 +290,12 @@ func producerAccessed(p *producerNode) {
 			nextLink = consumer.producersHead
 		}
 		if nextLink != nil && nextLink.dep == p {
-			if consumer.hasFlag(flagPrefixDiverged) && prevLink != nil && consumerHasPrefixDep(consumer, prevLink, p) {
-				prevLink.nextDep = nextLink.nextDep
-				if nextLink.isInLive() {
-					producerRemoveLiveConsumerLink(nextLink)
-				}
-				consumer.recycleLink(nextLink)
-				return
-			}
 			consumer.producersTail = nextLink
 			nextLink.depVersion = p.version
 			return
 		}
 	}
 
-	if prevLink != nil && consumerHasPrefixDep(consumer, prevLink, p) {
-		return
-	}
-
-	if nextLink != nil {
-		consumer.addFlag(flagPrefixDiverged)
-	}
 	newLink := consumer.allocLink(p, p.version, nextLink)
 	consumer.producersTail = newLink
 	if prevLink != nil {
@@ -336,17 +318,13 @@ func producerUpdateValueVersion(c *consumerNode) {
 		return
 	}
 
-	if c.flags&(flagDirty|flagUnset|flagMustPoll) == 0 {
-		if c.flags&flagCycleErrored == 0 && (c.flags&flagLive != 0 || c.lastCleanEpoch == rt.graphEpoch) {
+	if !c.hasFlag(flagDirty) && !c.mustRecompute() {
+		if c.isLive() || c.lastCleanEpoch == rt.graphEpoch {
 			return
 		}
 	}
 
-	if c.hasFlag(flagPolling) {
-		panic(cyclePanicMsg)
-	}
-
-	if !c.hasFlag(flagUnset) && !c.hasFlag(flagCycleErrored) && !consumerPollProducersForChange(c) {
+	if !c.mustRecompute() && !consumerPollProducersForChange(c) {
 		c.markClean()
 		return
 	}
@@ -356,45 +334,22 @@ func producerUpdateValueVersion(c *consumerNode) {
 }
 
 func consumerPollProducersForChange(c *consumerNode) bool {
-	c.addFlag(flagPolling)
-	completed := false
-	defer func() {
-		c.removeFlag(flagPolling)
-		if !completed && !c.hasFlag(flagAlwaysLive) {
-			c.addFlag(flagMustPoll)
-			c.removeFlag(flagDirty)
-		}
-	}()
-
 	for link := c.producersHead; link != nil; link = link.nextDep {
 		prod := link.dep
 		seenVersion := link.depVersion
 
 		if seenVersion != prod.version {
-			completed = true
 			return true
 		}
 
 		if up := prod.asConsumer(); up != nil {
 			producerUpdateValueVersion(up)
 			if seenVersion != prod.version {
-				completed = true
 				return true
 			}
 		}
 	}
-	completed = true
 	return false
-}
-
-func nextNotifyConsumerLink(p *producerNode, link, prev *dependencyLink) *dependencyLink {
-	if link.dep == p && link.isInLive() {
-		return link.nextSub
-	}
-	if prev != nil && prev.dep == p && prev.isInLive() {
-		return prev.nextSub
-	}
-	return p.consumersHead
 }
 
 func producerNotifyConsumers(p *producerNode) {
@@ -405,88 +360,23 @@ func producerNotifyConsumers(p *producerNode) {
 	rt := p.rt
 	prev := rt.inNotificationPhase
 	rt.inNotificationPhase = true
-	var curLink, curPrev *dependencyLink
-	completed := false
 	defer func() {
-		if !completed && curLink != nil {
-			for link := nextNotifyConsumerLink(p, curLink, curPrev); link != nil; link = link.nextSub {
-				if sub := link.sub; sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
-					consumerMarkDirtyRecover(sub)
-				}
-			}
-		}
 		rt.inNotificationPhase = prev
 	}()
 
-	for link := p.consumersHead; link != nil; {
-		curLink = link
-		curPrev = link.prevSub
+	for link := p.consumersHead; link != nil; link = link.nextSub {
 		sub := link.sub
-		if sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
+		if !sub.hasFlag(flagDirty) {
 			consumerMarkDirty(sub)
-			link = nextNotifyConsumerLink(p, curLink, curPrev)
-			continue
-		}
-		link = link.nextSub
-	}
-	completed = true
-}
-
-func consumerMarkDirtyRecover(c *consumerNode) {
-	if c.hasFlag(flagDisposed) {
-		return
-	}
-	if c.hasFlag(flagDefaultEffect) {
-		c.addFlag(flagDirty)
-		if w, ok := c.hooks.(*Watch); ok {
-			enqueueDefaultEffect(w)
-		}
-		return
-	}
-	if c.hasFlag(flagAlwaysLive) {
-		return
-	}
-	if c.hasFlag(flagMustPoll) {
-		return
-	}
-	c.addFlag(flagMustPoll)
-	for link := c.consumersHead; link != nil; link = link.nextSub {
-		if sub := link.sub; sub != nil && !sub.hasFlag(flagDirty) && !sub.hasFlag(flagDisposed) {
-			consumerMarkDirtyRecover(sub)
 		}
 	}
 }
 
 func consumerMarkDirty(c *consumerNode) {
-	if c.hasFlag(flagDisposed) {
-		return
-	}
 	c.addFlag(flagDirty)
-	completed := false
-	defer func() {
-		if !completed {
-			c.removeFlag(flagDirty)
-			if !c.hasFlag(flagAlwaysLive) {
-				c.addFlag(flagMustPoll)
-			}
-		}
-	}()
 	producerNotifyConsumers(&c.producerNode)
 	if c.hooks != nil {
 		c.hooks.markedDirty()
-	}
-	completed = true
-}
-
-func clearUpstreamDirtyFirewall(c *consumerNode) {
-	for link := c.producersHead; link != nil; link = link.nextDep {
-		if up := link.dep.asConsumer(); up != nil && !up.hasFlag(flagAlwaysLive) {
-			if up.hasFlag(flagDirty) {
-				up.removeFlag(flagDirty)
-				up.addFlag(flagMustPoll)
-				clearUpstreamDirtyFirewall(up)
-			}
-		}
 	}
 }
 
@@ -504,12 +394,10 @@ func producerAddLiveConsumer(prod *producerNode, link *dependencyLink) {
 		tail.nextSub = link
 	} else {
 		prod.consumersHead = link
-		prod.addFlag(flagLive)
 	}
 	prod.consumersTail = link
 
 	if upConsumer != nil && !wasLive {
-		upConsumer.addFlag(flagLive)
 		for upLink := upConsumer.producersHead; upLink != nil; upLink = upLink.nextDep {
 			producerAddLiveConsumer(upLink.dep, upLink)
 		}
@@ -535,9 +423,6 @@ func producerRemoveLiveConsumerLink(link *dependencyLink) {
 		prevSub.nextSub = nextSub
 	} else {
 		prod.consumersHead = nextSub
-		if nextSub == nil && !prod.hasFlag(flagAlwaysLive) {
-			prod.removeFlag(flagLive)
-		}
 		if upConsumer := prod.asConsumer(); upConsumer != nil && !upConsumer.isLive() {
 			for upLink := upConsumer.producersHead; upLink != nil; upLink = upLink.nextDep {
 				if upLink.isInLive() {

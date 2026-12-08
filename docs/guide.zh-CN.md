@@ -1,6 +1,6 @@
 # `github.com/gradii/signals` 详细使用指南与架构手册
 
-[English](./guide.md) | **简体中文** | [返回 README](../README.zh-CN.md)
+[English](./guide.md) | **简体中文** | [架构边界宪章](./design-boundaries.zh-CN.md) | [返回 README](../README.zh-CN.md)
 
 `signals` 是一个面向 Go 1.27+ 的**零第三方依赖、强制显式 `*Runtime` 实例隔离、单协程无锁、零稳态内存分配（`0 allocs/op`）**细粒度响应式状态库（**零可变包级全局变量**）。其核心图算法与原语设计直接对齐 Angular Signals（包含 `Signal`、`Computed`、`LinkedSignal`、`Watch`/`Effect`、`OnCleanup`、`DestroyRef`、`Untrack`、`Batch`/`Flush`/`SetScheduler`），全部封装于显式的 `*signals.Runtime` 实例上，并配套提供面向 Go 并发后台任务的 `Resource` 与 `ScheduleAsync`。
 
@@ -261,8 +261,7 @@ w := rt.CreateWatch(
     },
     func(dirtyWatch *signals.Watch) {
         // 注意：此回调在 Push 通知阶段执行！
-        // 严禁在此处同步读写 Signal 或同步调用 dirtyWatch.Run()，只能将其入队
-        // （仅当 dirtyWatch 的 OnCleanup 不读写任何 Signal 时，才可在此处调用 dirtyWatch.Destroy()）！
+        // 严禁在此处同步读写 Signal、调用 dirtyWatch.Run() 或 dirtyWatch.Destroy()，只能将其入队！
         renderQueue = append(renderQueue, dirtyWatch)
     },
     false, // allowSignalWrites：渲染函数通常设为 false 禁止渲染期改状态
@@ -527,12 +526,12 @@ searchRes := rt.NewResourceWithOpt(
 
 ---
 
-## 4. 调试期单协程所有权守卫（`-race` / `-tags=sigdebug`）
+## 4. 调试期单协程所有权与契约校验（`-race` / `-tags=sigdebug`）
 
-为了帮助在开发与测试阶段第一时间揪出违规跨 Goroutine 直接读写某个 `Runtime` 的隐患，每个 `*Runtime` 都内置了独立的条件编译所有权守卫：
+为了在保持生产构建像 Angular Signals 一样极简（零空桩调用、零空 `defer`、不消耗 Go AST 内联预算）的同时，在开发与 CI 阶段彻底拦截所有 API 误用，`signals` 对齐 Angular 模块划分（`runtime`、`equality`、`graph`、`signal`、`computed`、`linked_signal`、`untracked`、`watch`、`effect`、`resource`），采用**10 组按模块物理隔离的 `<module>.go` 与 `<module>_debug.go` 双源码替代架构**（公共类型与错误位于 `api.go` / `errors.go`，详见 [《架构边界与防膨胀设计宪章》](./design-boundaries.zh-CN.md)）：
 
-- **生产默认编译（无标签）**：`rt.BindGoroutine()` 与所有内部校验函数均编译为空函数，`runtimeDebugGuard{}` 为 0 字节空结构体（**`0 ns`、`0 B` 开销**）。
-- **开启 `-race`（如 `go test -race`）或 `-tags=sigdebug`（如 `go run -tags=sigdebug .`）**：自动激活**按 `Runtime` 独立隔离**的协程所有权校验！不同 Goroutine 各自创建的 `Runtime`（或同一 Goroutine 内的多个 `Runtime`）均可调用 `rt.BindGoroutine()` 互不干扰；在单线程 `GOOS=js GOARCH=wasm` 下，`rt.BindGoroutine()` 会自动兼容浏览器 `js.FuncOf` 每事件协程模型，同时继续保留活跃调用栈与 `Resource` `loader` 违规拦截。
+- **生产默认编译（10 个 `<module>.go`，`!race && !sigdebug`）**：编译纯净零桩版源码，`Runtime` 不含任何调试字段，`rt.BindGoroutine()` 为空操作，热路径 **`0 ns`、`0 B`、`0 AST 调试节点`**。
+- **开启 `-race`（如 `go test -race`）或 `-tags=sigdebug`（10 个 `<module>_debug.go`）**：自动切换编译全量契约防御版替代源码！同时激活**按 `Runtime` 独立隔离**的协程所有权校验，以及对 `Computed+Untrack` 内写信号/调生命周期、`Resource` `params` 内创建嵌套 `Resource`/`Effect`/写信号、`EqualFn`/`String()`/`Scheduler`/`DestroyRef` 内误调 `OnCleanup`（或在 `EqualFn`/`String()` 内偷写信号）的全量强断言。在单线程 `GOOS=js GOARCH=wasm` 下，`rt.BindGoroutine()` 会自动兼容浏览器 `js.FuncOf` 每事件协程模型，同时继续保留活跃调用栈与 `Resource` `loader` 违规拦截。
 
 ### 最佳实践：在事件循环入口处调用 `rt.BindGoroutine()`
 
@@ -561,7 +560,7 @@ func runSessionLoop() {
 
 | 结构体 | 精确大小（64-bit） | 创建时堆分配次数 | 设计要点 |
 | --- | :---: | :---: | --- |
-| `producerNode` | **56 B** | — | 偏移 0 内嵌 `rt *Runtime` 指针 + 紧凑位标志 `uint16` + 状态 `uint8` + 内联计数 `uint8` |
+| `producerNode` | **56 B** | — | 偏移 0 内嵌 `rt *Runtime` 指针 + 紧凑位标志 `uint8` + 状态 `uint8` + `O(1)` 追踪去重 `lastTrackID uint32` |
 | `dependencyLink` | **48 B** | 0（≤2 依赖时内联） | 双向订阅边与前向依赖边复用同一侵入式节点 |
 | `Signal[int]` | **72 B** | **1 alloc** | 单次堆分配，内嵌 `producerNode` + 强类型 `T` 值 + `EqualFn[T]` |
 | `consumerNode` | **200 B** | — | `producerNode` 强制偏移 0 嵌入 + 内联 2 槽 `dependencyLink` 池 + 回收自由链表 |

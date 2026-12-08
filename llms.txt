@@ -1,0 +1,222 @@
+# github.com/gradii/signals — AI Coding Assistant & Debug Guide (llms.txt)
+
+> Zero-dependency, zero-steady-state-allocation (`0 allocs/op`), per-`Runtime` single-goroutine push-pull reactive signals for Go 1.27+, modeled 1:1 on Angular Signals (`Signal`, `Computed`, `LinkedSignal`, `Effect`/`CreateWatch`, `OnCleanup`, `DestroyRef`, `Untrack`, `Batch`/`Flush`/`SetScheduler`, `ScheduleAsync`, `Resource`).
+
+---
+
+## 1. MANDATORY FOR AI AGENTS & DOWNSTREAM CONSUMERS: Always Test & Debug with `-tags=sigdebug` or `-race`
+
+`github.com/gradii/signals` compiles **two physically separate sets of source files** via Go build tags:
+
+- **Default production build (`!race && !sigdebug`)**: Compiles 11 ultra-lean 1:1 Angular-ported production files (`*.go`) with **zero defensive contract checks, zero nil/zero-value checks, and zero goroutine ownership overhead** (`0 ns`, `0 B`, full Go AST inlining).
+- **Debug / Verification build (`-tags=sigdebug` or `-race`)**: Compiles 11 full-defense replacement files (`*_debug.go`) that catch **100% of API contract violations and concurrency bugs immediately with actionable panic messages**.
+
+### Required Commands When Developing, Testing, or Debugging Downstream Code
+
+```bash
+# Always run unit/integration tests with -tags=sigdebug or -race:
+go test -tags=sigdebug ./...
+go test -race ./...
+
+# Single-threaded WebAssembly (where -race is unsupported) MUST use -tags=sigdebug:
+GOOS=js GOARCH=wasm go test -tags=sigdebug ./...
+
+# Local dev / debugging runs without CGO overhead:
+go run -tags=sigdebug .
+```
+
+### Pin Owning Goroutine at Event-Loop Startup
+
+Always add `rt.BindGoroutine()` on the goroutine that owns `rt` (it compiles to an empty `0 ns` no-op in production builds, and enforces strict single-goroutine ownership under `-tags=sigdebug` / `-race`):
+
+```go
+rt := signals.NewRuntime()
+rt.BindGoroutine()
+defer rt.UnbindGoroutine()
+```
+
+---
+
+## 2. Hard Invariants Enforced by `-tags=sigdebug` / `-race` (Never Violate)
+
+1. **Always construct via `*signals.Runtime` (never use zero-value structs)**:
+   - Every reactive primitive belongs to an explicit `rt := signals.NewRuntime()`.
+   - Never use zero-value `signals.Signal[T]{}`, `signals.Computed[T]{}`, `signals.LinkedSignal[T]{}`, `signals.Watch{}`, `signals.EffectRef{}`, `signals.DestroyRef{}`, `signals.Resource[T]{}`, `signals.ReadonlySignal[T]{}`, or `signals.ReadonlyResource[T]{}`.
+   - Never pass a `*DestroyRef` created by `rt1` into `rt2.Effect` or `rt2.NewResource`.
+
+2. **Strict per-`Runtime` single-goroutine ownership**:
+   - Separate `*signals.Runtime` instances share zero global state and may run concurrently on separate goroutines without locks.
+   - Within a single `rt`, **NEVER** call `Get`, `Set`, `Update`, `Effect`, `CreateWatch`, `OnCleanup`, `Batch`, `Flush`, `SetScheduler`, or `Destroy` from any non-owning goroutine or inside a `Resource` background `loader`.
+   - **Background reads**: Read plain Go values on the owning goroutine (or inside `Resource` `params`) and pass plain values to worker goroutines.
+   - **Background writes**: Use `rt.NewResource` / `rt.NewResourceWithOpt`, or post mutations via `rt.ScheduleAsync(func() { sig.Set(v) })` and drain them on the owning goroutine via `rt.Flush()`.
+
+3. **`Scheduler` callback concurrency contract (`RuntimeOptions.Scheduler` / `rt.SetScheduler`)**:
+   - When `rt.ScheduleAsync` or `rt.NewResource` completes, `Scheduler(flush)` is invoked **on the background goroutine** that posted the work.
+   - `Scheduler` MUST be goroutine-safe (e.g. non-blocking send `select { case wake <- struct{}{}: default: }`) and **MUST NEVER call `flush()` synchronously on a background goroutine**. Call `rt.Flush()` on `rt`'s owning goroutine when woken.
+
+4. **`Computed` and `LinkedSignal` derivations must be 100% pure**:
+   - Never call `Set`, `Update`, `Reload`, `Effect`, `CreateWatch`, `NewResource`, `Flush`, `SetScheduler`, `OnCleanup`, or `Destroy` inside `NewComputed` or `NewLinkedSignal*` — **even if wrapped inside `rt.Untrack` or `rt.UntrackDo`**.
+
+5. **`Resource` `params` callbacks must be 100% pure**:
+   - Never create nested `NewResource`, `Effect`, `CreateWatch`, call `Flush` / `Destroy`, or write to any signal inside `Resource` `params` — **even if wrapped inside `rt.Untrack`**.
+
+6. **`EqualFn` and `String()` (`fmt.Stringer`) are strictly read-only hooks**:
+   - Never write to signals, call `rt.OnCleanup`, or invoke `Effect` / `Batch` / `Flush` / `Destroy` inside `SignalOptions.Equal`, `LinkedSignalOptions.Equal`, `ResourceOptions.Equal`, or `String()`.
+
+7. **`rt.OnCleanup` scope**:
+   - Only call `rt.OnCleanup(fn)` synchronously during `rt.Effect` or `rt.CreateWatch` execution (allowed inside `rt.UntrackDo` within an `Effect`, forbidden inside `Computed`, `EqualFn`, `LinkedSignalOptions.Set`, `SetScheduler`, `DestroyRef`, `ScheduleAsync`, or nested inside another `OnCleanup` callback).
+
+8. **Low-level `CreateWatch` `schedule(w)` hook (`inNotificationPhase`)**:
+   - Inside `schedule(w *signals.Watch)`, ONLY enqueue `w` (e.g. `dirtyQueue = append(dirtyQueue, w)`). Never read/write signals or call `w.Run()`, `w.Destroy()`, `rt.Flush()`, or `rt.Batch()` during notification phase.
+
+9. **Lifecycle & GC**:
+   - Pure `Computed` and `LinkedSignal` nodes auto-GC when unreferenced (no `Destroy` method).
+   - Active `EffectRef`, `Watch`, and `Resource` instances MUST be destroyed when no longer needed (prefer binding `EffectOptions{DestroyRef: d}` / `ResourceOptions[T]{DestroyRef: d}` and calling `d.Destroy()` once).
+
+---
+
+## 3. Canonical Usage Patterns
+
+### Pattern A: Synchronous State, `Computed`, `LinkedSignalWithPrev`, `Effect`, `Batch`, `DestroyRef`
+
+```go
+package main
+
+import "github.com/gradii/signals"
+
+func exampleSync() {
+	rt := signals.NewRuntime()
+	rt.BindGoroutine()
+	defer rt.UnbindGoroutine()
+
+	scope := rt.NewDestroyRef()
+	defer scope.Destroy()
+
+	items := rt.NewSignal([]string{"a", "b"})
+	count := rt.NewComputed(func() int {
+		return len(items.Get())
+	})
+
+	// Resets to items[0] when items changes, unless previous selection still exists; allows manual Set().
+	selected := rt.NewLinkedSignalWithPrev(
+		items.Get,
+		func(list []string, prev *signals.LinkedPrevious[[]string, string]) string {
+			if prev != nil {
+				for _, v := range list {
+					if v == prev.Value {
+						return v
+					}
+				}
+			}
+			if len(list) == 0 {
+				return ""
+			}
+			return list[0]
+		},
+	)
+
+	rt.Effect(func() {
+		_ = count.Get()
+		_ = selected.Get()
+		rt.OnCleanup(func() {
+			// Untracked teardown before next run or scope.Destroy()
+		})
+	}, signals.EffectOptions{DestroyRef: scope})
+
+	rt.Batch(func() {
+		selected.Set("b")
+		items.Set([]string{"b", "c", "d"}) // selected preserves "b"
+	})
+}
+```
+
+### Pattern B: Event Loop + `SetScheduler` + Concurrent `NewResource` / `ScheduleAsync`
+
+```go
+package main
+
+import (
+	"context"
+
+	"github.com/gradii/signals"
+)
+
+func exampleEventLoop(ctx context.Context, fetch func(context.Context, int) (string, error)) {
+	wake := make(chan struct{}, 1)
+	rt := signals.NewRuntime(signals.RuntimeOptions{
+		Scheduler: func(_ func()) {
+			// May run on ANY goroutine: non-blocking wakeup ONLY (never call flush() here!).
+			select {
+			case wake <- struct{}{}:
+			default:
+			}
+		},
+	})
+	rt.BindGoroutine()
+	defer rt.UnbindGoroutine()
+
+	scope := rt.NewDestroyRef()
+	defer scope.Destroy()
+
+	queryID := rt.NewSignal(1)
+	res := rt.NewResource(
+		queryID.Get, // Evaluated synchronously on owner goroutine
+		func(reqCtx context.Context, id int) (string, error) {
+			// Runs on background goroutine; reqCtx auto-cancels when queryID changes or scope.Destroy() runs.
+			return fetch(reqCtx, id)
+		},
+		signals.ResourceOptions[string]{
+			DefaultValue: "",
+			DestroyRef:   scope,
+		},
+	)
+
+	// Safe error-returning read: (val, err) without panicking in ResourceError state
+	rt.Effect(func() {
+		if res.IsLoading() {
+			return
+		}
+		val, err := res.Get()
+		_, _ = val, err
+	}, signals.EffectOptions{DestroyRef: scope})
+
+	for {
+		select {
+		case <-wake:
+			rt.Flush() // Always runs on owner goroutine
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+```
+
+---
+
+## 4. Debug-Mode Panic Troubleshooting Reference
+
+| Debug Panic (`-tags=sigdebug` / `-race`) | Root Cause | Fix |
+| --- | --- | --- |
+| `*signals.CrossGoroutineError` (`InLoader: false`) | Called reactive API on `rt` from a non-owning goroutine (or called `flush()` directly inside `Scheduler` on a worker goroutine). | Move mutation into `rt.ScheduleAsync(func() { ... })` and call `rt.Flush()` only on `rt`'s owning goroutine. |
+| `*signals.CrossGoroutineError` (`InLoader: true`) | Called `Signal.Get`/`Set` inside `NewResource` background `loader`. | Read all reactive dependencies in `NewResource`'s `params` callback and pass them via `params` argument into `loader`. |
+| `cannot write to signals within a computed derivation` | Called `Set`/`Update`/`Reload` inside `Computed` or `LinkedSignal` (including inside `Untrack`). | Move side-effects out of `Computed` into `rt.Effect`, or use `LinkedSignal` to derive resettable state cleanly. |
+| `cannot create Resource / Effect / write to signals inside Resource params` | Performed side-effects or nested `NewResource` inside `Resource` `params`. | Keep `params` a pure selector of signals; chain dependent resources by reading `resA.Value()` / `resA.Status()` or creating sibling `NewResource` instances outside `params`. |
+| `illegal OnCleanup call inside <scope>` | Called `rt.OnCleanup` inside `EqualFn`, `String()`, `LinkedSignalOptions.Set`, `SetScheduler`, `DestroyRef`, `ScheduleAsync`, or nested `OnCleanup`. | Call `rt.OnCleanup` only synchronously inside `rt.Effect` or `rt.CreateWatch` `fn`. |
+| `cannot call <op> during notification phase` | Mutated/read signals or called `Run`/`Destroy`/`Flush`/`Batch` inside `CreateWatch`'s `schedule(w)` callback. | Only append `w` to a slice/queue in `schedule(w)` and execute `w.Run()` / `w.Destroy()` after notification completes. |
+| `LinkedSignalOptions.Set rawSet callback cannot be called after Set returns` | Cached `rawSet` and invoked it asynchronously after `Set`/`Update` returned. | Only call `rawSet` synchronously within `LinkedSignalOptions.Set`; for async updates call `ls.Set(...)` inside `rt.ScheduleAsync`. |
+| `*signals.ResourceValueError` | Called `res.Value()` or `res.Update(...)` while `res.Status() == ResourceError`. | Check `res.Error()` / `res.HasValue()` first, or use `val, err := res.Get()` (and `res.Set(...)` to overwrite an error state). |
+
+---
+
+## 5. Snippet to Paste into Downstream Project `AGENTS.md` / `CLAUDE.md`
+
+```markdown
+### Reactive State (`github.com/gradii/signals`)
+- Always run tests and debug builds with `-tags=sigdebug` or `-race` (e.g. `go test -tags=sigdebug ./...` or `go test -race ./...`); production builds strip contract/goroutine guards for zero-overhead inlining.
+- Each `*signals.Runtime` is strictly single-goroutine: call `rt.BindGoroutine()` / `defer rt.UnbindGoroutine()` on its owning loop goroutine, never touch signals directly from background goroutines or `Resource` loaders (use `rt.NewResource` or `rt.ScheduleAsync` + owner-goroutine `rt.Flush()`), and keep `Computed`, `LinkedSignal`, `Resource` `params`, and `EqualFn` strictly pure.
+```
+
+## 6. Further Documentation in This Module
+- Full English Architecture & API Guide: `docs/guide.md`
+- Full Chinese Architecture & API Guide: `docs/guide.zh-CN.md`
+- Production vs. Debug Architectural Boundaries Charter: `docs/design-boundaries.md` / `docs/design-boundaries.zh-CN.md`

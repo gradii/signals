@@ -1,27 +1,18 @@
+//go:build !race && !sigdebug
+
 package signals
 
-// Untrack executes fn without tracking reactive dependencies on this Runtime and returns its result
-// (aligned with Angular's untracked.ts).
+// 1:1 Go port of Angular's packages/core/primitives/signals/src/untracked.ts.
+
+// Untrack executes fn without recording any signal reads on rt's active consumer and returns fn's result.
 func (rt *Runtime) Untrack[T any](fn func() T) T {
-	rt.mustNotBeNil()
-	if fn == nil {
-		panic("signals: Untrack fn cannot be nil")
-	}
-	rt.enterGoroutine("Runtime.Untrack", "")
-	defer rt.leaveGoroutine()
 	prev := rt.setActiveConsumer(nil)
 	defer rt.setActiveConsumer(prev)
 	return fn()
 }
 
-// UntrackDo executes a void callback fn without tracking reactive dependencies on this Runtime.
+// UntrackDo executes a void function fn without recording any signal reads on rt's active consumer.
 func (rt *Runtime) UntrackDo(fn func()) {
-	rt.mustNotBeNil()
-	if fn == nil {
-		panic("signals: UntrackDo fn cannot be nil")
-	}
-	rt.enterGoroutine("Runtime.UntrackDo", "")
-	defer rt.leaveGoroutine()
 	prev := rt.setActiveConsumer(nil)
 	defer rt.setActiveConsumer(prev)
 	fn()

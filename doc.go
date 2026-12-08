@@ -39,9 +39,10 @@
 //     [Signal.Update], [Signal.AsReadonly]).
 //   - [Runtime.NewComputed]: Strictly read-only, lazily memoized derivation
 //     ([Computed.Get]). Panics performed inside a computation are cached and
-//     re-panicked until an upstream dependency changes. Signal mutations inside
-//     a [Computed] or [LinkedSignal] derivation panic unconditionally, even if
-//     wrapped in [Runtime.Untrack] or [Runtime.UntrackDo].
+//     re-panicked until an upstream dependency changes. Direct signal mutations
+//     inside a [Computed] or [LinkedSignal] derivation panic unconditionally
+//     (and mutations or lifecycle calls wrapped in [Runtime.Untrack] /
+//     [Runtime.UntrackDo] panic under -tags=sigdebug or -race).
 //   - [Runtime.NewLinkedSignal] and [Runtime.NewLinkedSignalWithPrev]: Writable
 //     derived state that automatically resets when upstream dependencies change
 //     while supporting manual [LinkedSignal.Set] and [LinkedSignal.Update]
@@ -75,8 +76,30 @@
 //     callback into that Runtime's thread-safe inbox drained by [Runtime.Flush]
 //     on the owning goroutine.
 //
-// Calling [Runtime.BindGoroutine] on the owning goroutine enables strict
-// per-Runtime ownership verification when compiled with -race or -tags=sigdebug,
-// panicking with [*CrossGoroutineError] on any cross-goroutine violation while
-// compiling to zero-cost no-ops in standard production builds.
+// # Debug Mode for Development, Testing & AI Assistants (-tags=sigdebug / -race)
+//
+// This package compiles two physically separate module implementations:
+//
+//   - Default production build (!race && !sigdebug): 1:1 Angular-aligned
+//     zero-guard implementation with zero nil/contract/goroutine check overhead
+//     for maximum Go AST inlining and 0 allocs/op performance.
+//   - Debug / Race build (-tags=sigdebug or -race): Full-defense replacement
+//     modules (*_debug.go) that immediately catch cross-goroutine access,
+//     Resource loader signal access, zero-value reactive structs, nil callbacks,
+//     cross-Runtime DestroyRef mixing, Computed+Untrack writes or side-effects,
+//     Resource params side-effects, read-only EqualFn/String() mutations,
+//     escaped LinkedSignal rawSet calls, and notification-phase violations.
+//
+// Downstream consumers and AI coding assistants should ALWAYS run tests and
+// debugging sessions with -tags=sigdebug or -race:
+//
+//	go test -tags=sigdebug ./...
+//	go test -race ./...
+//	GOOS=js GOARCH=wasm go test -tags=sigdebug ./...
+//
+// Calling [Runtime.BindGoroutine] (with defer [Runtime.UnbindGoroutine]) on the
+// owning loop goroutine pins strict per-Runtime goroutine ownership under
+// -tags=sigdebug or -race (panicking with [*CrossGoroutineError] on violations)
+// while compiling to an empty no-op in production builds. See llms.txt in the
+// module root for a compact AI coding assistant reference.
 package signals

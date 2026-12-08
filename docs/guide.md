@@ -1,6 +1,6 @@
 # `github.com/gradii/signals` Developer Guide & Architecture Manual
 
-**English** | [简体中文](./guide.zh-CN.md) | [Back to README](../README.md)
+**English** | [简体中文](./guide.zh-CN.md) | [Design Boundaries Charter](./design-boundaries.md) | [Back to README](../README.md)
 
 `signals` is a **zero-dependency, per-`Runtime` lock-free single-goroutine, zero-steady-state-allocation (`0 allocs/op`)** fine-grained reactive state library for Go 1.27+, with **zero mutable package-level global variables**. Its two-phase push-pull graph algorithm and core primitives map directly to Angular Signals (`Signal`, `Computed`, `LinkedSignal`, `Watch`/`Effect`, `OnCleanup`, `DestroyRef`, `Untrack`, `Batch`/`Flush`/`SetScheduler`), encapsulated inside an explicit `*signals.Runtime` and augmented with `Resource` and `ScheduleAsync` to bridge Go's concurrent background goroutines safely.
 
@@ -261,8 +261,7 @@ w := rt.CreateWatch(
     },
     func(dirtyWatch *signals.Watch) {
         // Invoked during the Push notification phase!
-        // Never read/write signals or call dirtyWatch.Run() synchronously here — enqueue dirtyWatch
-        // (calling dirtyWatch.Destroy() here is only valid if its OnCleanup does not read/write signals).
+        // Never read/write signals or call dirtyWatch.Run() / dirtyWatch.Destroy() synchronously here — only enqueue dirtyWatch.
         renderQueue = append(renderQueue, dirtyWatch)
     },
     false, // allowSignalWrites: typically false for pure view renderers
@@ -526,12 +525,12 @@ searchRes := rt.NewResourceWithOpt(
 
 ---
 
-## 4. Debug Single-Goroutine Ownership Guard (`-race` / `-tags=sigdebug`)
+## 4. Debug Single-Goroutine Ownership & Contract Guards (`-race` / `-tags=sigdebug`)
 
-To catch accidental cross-goroutine reactive calls early during development and CI, each `*Runtime` embeds an isolated build-tag-gated ownership guard:
+To keep production builds completely free of debug stub calls and no-op `defer`s (preserving Go's AST inliner budget) while catching API contract violations uncompromisingly during development and CI, `signals` mirrors Angular's module layout (`runtime`, `equality`, `graph`, `signal`, `computed`, `linked_signal`, `untracked`, `watch`, `effect`, `resource`) with **10 paired `<module>.go` and `<module>_debug.go` replacement source files** (with shared public types/errors in `api.go` and `errors.go`; see the [Architectural Boundaries & Anti-Bloat Charter](./design-boundaries.md)):
 
-- **Production Builds (default)**: `rt.BindGoroutine()` and all internal guard checks compile down to empty functions and a zero-sized `runtimeDebugGuard{}` struct (**`0 ns`, `0 B` overhead**).
-- **Debug / Race Builds (`-race` or `-tags=sigdebug`)**: Activates per-`Runtime` goroutine ownership checks automatically! Separate goroutines running separate `*Runtime` instances (or a single goroutine driving multiple `*Runtime` instances) can each call `rt.BindGoroutine()` without interfering with one another. On single-threaded `GOOS=js GOARCH=wasm`, `rt.BindGoroutine()` adapts automatically to `syscall/js` per-event goroutines while preserving active-stack and `Resource` `loader` guards.
+- **Production Builds (10 `<module>.go` files, `!race && !sigdebug`)**: Compiles pure zero-guard modules where `Runtime` omits all debug fields and `rt.BindGoroutine()` is an empty no-op (**`0 ns`, `0 B`, `0 debug AST nodes`**).
+- **Debug / Race Builds (10 `<module>_debug.go` files, `-race` or `-tags=sigdebug`)**: Compiles full-defense replacement modules — enforcing per-`Runtime` goroutine ownership, blocking `Computed + Untrack` writes/lifecycle calls, blocking nested `Resource`/`Effect`/writes inside `Resource` `params`, blocking `OnCleanup` inside `EqualFn`/`String()`/`Scheduler`/`DestroyRef`, and blocking signal writes inside `EqualFn`/`String()`. On single-threaded `GOOS=js GOARCH=wasm`, `rt.BindGoroutine()` adapts automatically to `syscall/js` per-event goroutines while preserving active-stack and `Resource` `loader` guards.
 
 ### Best Practice: Call `rt.BindGoroutine()` at Loop Startup
 
@@ -560,7 +559,7 @@ Any violation immediately panics with a structured `*signals.CrossGoroutineError
 
 | Struct | Exact Size (64-bit) | Creation Heap Allocs | Architectural Notes |
 | --- | :---: | :---: | --- |
-| `producerNode` | **56 B** | — | `rt *Runtime` at offset 0 + compact `uint16` flags + `uint8` state + `uint8` inline link counter |
+| `producerNode` | **56 B** | — | `rt *Runtime` at offset 0 + compact `uint8` flags + `uint8` state + `O(1)` `lastTrackID uint32` dedup |
 | `dependencyLink` | **48 B** | 0 (inline for ≤2 deps) | Intrusive node shared by forward dependency list and reverse live-subscriber list |
 | `Signal[int]` | **72 B** | **1 alloc** | Single heap object embedding `producerNode` + typed `T` value + `EqualFn[T]` |
 | `consumerNode` | **200 B** | — | `producerNode` embedded at byte offset 0 + 2-slot `inlineLinks` pool + `freeLinks` freelist |

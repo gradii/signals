@@ -48,28 +48,13 @@ func TestUntrack(t *testing.T) {
 		src.Set(3)
 		assert.Equal(t, 30, sink.Get())
 
-		// Direct signal writes AND Untrack/UntrackDo-wrapped signal writes inside Computed or LinkedSignal must panic!
+		// Direct signal writes inside Computed must panic (prod vs debug Untrack behavior is covered
+		// separately in prod_test.go and computed_debug_test.go; see docs/design-boundaries.zh-CN.md).
 		badDirect := rt.NewComputed(func() int {
 			sink.Set(99)
 			return 1
 		})
 		assert.Panics(t, func() { _ = badDirect.Get() })
-
-		badUntracked := rt.NewComputed(func() int {
-			return rt.Untrack(func() int {
-				sink.Set(99)
-				return 1
-			})
-		})
-		assert.Panics(t, func() { _ = badUntracked.Get() })
-
-		badLinkedUntracked := rt.NewLinkedSignal(func() int {
-			rt.UntrackDo(func() {
-				sink.Set(99)
-			})
-			return 1
-		})
-		assert.Panics(t, func() { _ = badLinkedUntracked.Get() })
 		assert.Equal(t, 30, sink.Get())
 	})
 

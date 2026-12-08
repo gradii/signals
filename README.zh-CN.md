@@ -5,7 +5,9 @@
 面向 Go 1.27+ 的**零第三方依赖、零稳态分配（`0 allocs/op`）、显式 `*Runtime` 实例隔离、单协程无锁** Push-Pull 细粒度响应式信号库（无任何可变包级全局变量；架构与原语设计对齐 Angular Signals 的响应式图、`LinkedSignal`、`Watch`/`Effect` 以及并发异步 `Resource`）。
 
 📖 **文档导航**：
+- **[🤖 AI 编程助手与第三方接入速查 (`llms.txt`)](./llms.txt)** — **供 AI Agent（Claude Code / Cursor / Copilot / Antigravity / Context7）读取的集成规范、`-tags=sigdebug` 必开调试指令与报错速查表**
 - **[详细中文使用指南与架构手册 (`docs/guide.zh-CN.md`)](./docs/guide.zh-CN.md)** — 完整的架构原理、API 详解、并发规范、内存布局与 FAQ
+- **[架构边界与防膨胀设计宪章 (`docs/design-boundaries.zh-CN.md`)](./docs/design-boundaries.zh-CN.md)** — 对齐 Angular 模块的 11 组 `<module>.go` vs. `<module>_debug.go` 三层防御契约与 Code Review 准则
 - **[English Developer Guide & Architecture Manual (`docs/guide.md`)](./docs/guide.md)** — Full English architecture and API manual
 - **GoDoc 包参考（[`doc.go`](./doc.go) & [`example_test.go`](./example_test.go)）** — 执行 `go doc github.com/gradii/signals` 查看包文档与可运行示例
 
@@ -132,6 +134,17 @@ for {
 }
 ```
 
-## 调试期协程所有权守卫（`-race` / `-tags=sigdebug`）
+## 🤖 调试期全量契约守卫与 AI 辅助开发必读（`-tags=sigdebug` / `-race`）
 
-当开启 `-race` 或 `-tags=sigdebug` 编译时，在所属协程入口调用 `rt.BindGoroutine()` 即可对该 `Runtime` 启用严格的运行时协程所有权校验：任何来自 `Resource` 后台 `loader` 或非所属 Goroutine 的违规直接读写都会立即抛出结构化的 `*signals.CrossGoroutineError`。不同协程各自的 `Runtime` 可同时独立 `BindGoroutine()` 互不冲突；在标准生产构建中，所有校验钩子均编译为空内联函数（`0 ns`、`0 B` 开销）。
+`signals` 采用**物理隔离的双源码编译架构**：默认生产构建（`!race && !sigdebug`）编译 1:1 对齐 Angular `ngDevMode = false` 的零防御极速实现（`0 ns`、`0 B`、满血内联）；而 **`-tags=sigdebug` 或 `-race`** 则切换编译写满全量防御的 11 个 `*_debug.go` 替代实现，100% 当场拦截跨协程访问、`Resource` `loader` 碰信号、零值结构体调用、`Computed+Untrack` 偷写信号、`Resource params` 副作用、`EqualFn`/`String()` 只读违规与通知期重入。
+
+**第三方项目开发、联调、跑单测以及使用 AI 编程助手时，请务必开启 `-tags=sigdebug` 或 `-race`，并在主循环入口调用 `rt.BindGoroutine()`**：
+
+```bash
+go test -tags=sigdebug ./...                      # 零 CGO 开销开启全量契约与跨协程校验
+go test -race ./...                               # 同时开启 Go Race Detector + signals 全量契约校验
+GOOS=js GOARCH=wasm go test -tags=sigdebug ./...  # WebAssembly 单线程环境开启契约校验
+go run -tags=sigdebug .                           # 本地开发调试运行
+```
+
+> 💡 **AI 接入提示**：仓库根目录内置符合行业标准的 **[`llms.txt`](./llms.txt)**（随 Go Module 缓存一起分发至 `$GOMODCACHE`），同时 `go doc github.com/gradii/signals` 亦内嵌完整调试规范。你也可以将 [`llms.txt` §5](./llms.txt) 中的 2 行规则片段直接粘贴到下游业务仓库的 `AGENTS.md` / `CLAUDE.md` 中，让 AI 自动使用 `-tags=sigdebug` 调试。

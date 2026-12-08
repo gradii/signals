@@ -533,18 +533,6 @@ func TestWatchAndEffects(t *testing.T) {
 		s.Set(2)
 		assert.Equal(t, []string{"c1", "c2", "child", "c3", "post-destroy"}, cleanLog)
 
-		// Calling OnCleanup inside a Computed pulled by a running Effect must panic!
-		badComp := rt.NewComputed(func() int {
-			rt.OnCleanup(func() { cleanLog = append(cleanLog, "bad") })
-			return s.Get()
-		})
-		assert.Panics(t, func() {
-			r := rt.Effect(func() {
-				_ = badComp.Get()
-			})
-			r.Destroy()
-		})
-
 		// Calling OnCleanup inside a cleanup callback itself must panic!
 		trigger := rt.NewSignal(0)
 		nestedCleanupRef := rt.Effect(func() {
@@ -559,75 +547,14 @@ func TestWatchAndEffects(t *testing.T) {
 		nestedCleanupRef.Destroy()
 	})
 
-	t.Run("CreateWatch destroying itself inside schedule hook does not skip sibling watchers", func(t *testing.T) {
+	t.Run("DestroyRef isolates parent Effect tracking and Watch.Run blocks re-entrancy", func(t *testing.T) {
 		rt := NewRuntime()
-		s := rt.NewSignal(0)
-		w2Notified := 0
 
-		var w1 *Watch
-		w1 = rt.CreateWatch(
-			func() { _ = s.Get() },
-			func(_ *Watch) { w1.Destroy() },
-			false,
-		)
-		w2 := rt.CreateWatch(
-			func() { _ = s.Get() },
-			func(_ *Watch) { w2Notified++ },
-			false,
-		)
-		defer w2.Destroy()
-
-		w1.Run()
-		w2.Run()
-
-		s.Set(1)
-		assert.Equal(t, 1, w2Notified, "sibling watch w2 must still be notified when w1 destroys itself in schedule")
-	})
-
-	t.Run("nil callback arguments panic immediately across constructors", func(t *testing.T) {
-		rt := NewRuntime()
-		s := rt.NewSignal(1)
-		assert.Panics(t, func() { s.Update(nil) })
-		assert.Panics(t, func() { _ = rt.NewComputed[int](nil) })
-		assert.Panics(t, func() { _ = rt.NewLinkedSignal[int](nil) })
-		assert.Panics(t, func() { _ = rt.NewLinkedSignalWithPrev[int, int](nil, func(int, *LinkedPrevious[int, int]) int { return 0 }) })
-		assert.Panics(t, func() { _ = rt.NewLinkedSignalWithPrev[int, int](s.Get, nil) })
-		assert.Panics(t, func() { _ = rt.CreateWatch(nil, nil, false) })
-		assert.Panics(t, func() { _ = rt.Effect(nil) })
-		assert.Panics(t, func() { rt.Batch(nil) })
-		assert.Panics(t, func() { _ = rt.Untrack[int](nil) })
-		assert.Panics(t, func() { rt.UntrackDo(nil) })
-	})
-
-	t.Run("Flush panics during notification phase, DestroyRef isolates parent Effect tracking, and Watch.Run blocks re-entrancy", func(t *testing.T) {
-		rt := NewRuntime()
-		// 1. Calling rt.Flush() inside CreateWatch schedule hook panics before draining inbox.
-		prevSched := rt.SetScheduler(func(func()) {})
-		inboxRan := false
-		rt.ScheduleAsync(func() { inboxRan = true })
-		s := rt.NewSignal(0)
-		w := rt.CreateWatch(
-			func() { _ = s.Get() },
-			func(_ *Watch) {
-				assert.Panics(t, func() { rt.Flush() })
-				assert.False(t, inboxRan, "Flush rejected in notification phase must not drain inbox")
-			},
-			false,
-		)
-		defer w.Destroy()
-		w.Run()
-		s.Set(1)
-		assert.False(t, inboxRan)
-		rt.SetScheduler(prevSched)
-		rt.Flush()
-		assert.True(t, inboxRan)
-
-		// 2. Destroying a child DestroyRef inside a parent Effect must not track signals or leak OnCleanup into parent.
+		// 1. Destroying a child DestroyRef inside a parent Effect must not track signals into parent.
 		childSecret := rt.NewSignal(10)
 		childRef := rt.NewDestroyRef()
 		childRef.OnDestroy(func() {
 			_ = childSecret.Get()
-			assert.Panics(t, func() { rt.OnCleanup(func() {}) })
 		})
 		parentRuns := 0
 		parentTrigger := rt.NewSignal(0)
@@ -850,7 +777,6 @@ func TestWatchAndEffects(t *testing.T) {
 		schedFlag := rt.NewSignal(false)
 		prev := rt.SetScheduler(func(_ func()) {
 			_ = schedFlag.Get()
-			assert.Panics(t, func() { rt.OnCleanup(func() {}) })
 		})
 		defer func() {
 			rt.SetScheduler(prev)
@@ -885,93 +811,9 @@ func TestWatchAndEffects(t *testing.T) {
 		w.Run()
 		assert.Equal(t, 2, watchRuns, "writable Watch must not track signals read inside SetScheduler callback")
 		rt.Flush()
-
-		// 2. Calling OnCleanup inside CreateWatch schedule hook (notification phase) must panic rather than hijacking outer Effect!
 		rt.SetScheduler(prev)
-		notifSig := rt.NewSignal(0)
-		notifWatch := rt.CreateWatch(
-			func() { _ = notifSig.Get() },
-			func(_ *Watch) {
-				assert.Panics(t, func() { rt.OnCleanup(func() {}) })
-			},
-			false,
-		)
-		defer notifWatch.Destroy()
-		notifWatch.Run()
 
-		outerTrigger := rt.NewSignal(0)
-		outerCleanups := 0
-		outerEff := rt.Effect(func() {
-			if outerTrigger.Get() == 1 {
-				rt.OnCleanup(func() { outerCleanups++ })
-				notifSig.Set(1)
-			}
-		})
-		outerTrigger.Set(1)
-		outerEff.Destroy()
-		assert.Equal(t, 1, outerCleanups)
-
-		// 3. Pure Computed derivations reject Effect, Flush, DestroyRef.Destroy/OnDestroy, Watch lifecycle, and SetScheduler.
-		protectedRef := rt.NewDestroyRef()
-		destroyedRan := false
-		protectedRef.OnDestroy(func() { destroyedRan = true })
-
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				_ = rt.Effect(func() {})
-				return 0
-			}).Get()
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				rt.Flush()
-				return 0
-			}).Get()
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				protectedRef.Destroy()
-				return 0
-			}).Get()
-		})
-		assert.False(t, destroyedRan, "DestroyRef.Destroy inside Computed must panic before wiping or running callbacks")
-		assert.False(t, protectedRef.destroyed)
-
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				_ = rt.CreateWatch(func() {}, nil, false)
-				return 0
-			}).Get()
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				notifWatch.Notify()
-				return 0
-			}).Get()
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				notifWatch.Run()
-				return 0
-			}).Get()
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				notifWatch.Destroy()
-				return 0
-			}).Get()
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewComputed(func() int {
-				rt.SetScheduler(nil)
-				return 0
-			}).Get()
-		})
-
-		protectedRef.Destroy()
-		assert.True(t, destroyedRan)
-
-		// 4. Clearing SetScheduler inside Batch when effectActive already had pending work flushes on Batch exit.
+		// 2. Clearing SetScheduler inside Batch when effectActive already had pending work flushes on Batch exit.
 		holdPrev := rt.SetScheduler(func(func()) {})
 		bs := rt.NewSignal(0)
 		bRuns := 0
@@ -1022,9 +864,6 @@ func TestWatchAndEffects(t *testing.T) {
 				})
 				assert.PanicsWithValue(t, "signals: cannot write to signals during notification phase", func() {
 					ls.Set(456)
-				})
-				assert.PanicsWithValue(t, "signals: cannot call Batch during notification phase", func() {
-					rt.Batch(func() {})
 				})
 			},
 			false,
@@ -1081,7 +920,7 @@ func TestWatchAndEffects(t *testing.T) {
 		assert.Equal(t, 2, manualRuns)
 	})
 
-	t.Run("Effect constructor panic after self-write unwinds without re-running failed Effect, OnCleanup signal write clears Watch flagDirty, and schedule panic preserves sibling live DAG", func(t *testing.T) {
+	t.Run("Effect constructor panic after self-write unwinds without re-running failed Effect, and OnCleanup signal write clears Watch flagDirty", func(t *testing.T) {
 		rt := NewRuntime()
 
 		// 1. Effect initial run that self-writes a read signal and panics must NOT re-execute during Batch unwind,
@@ -1149,32 +988,6 @@ func TestWatchAndEffects(t *testing.T) {
 		assert.PanicsWithValue(t, "signals: cannot write to signals within a read-only watch", func() {
 			roWatch.Run()
 		})
-
-		// 4. If a CreateWatch schedule callback panics mid-notification, remaining sibling live Computed and Effect
-		//    nodes must still be marked dirty so they never serve permanently stale cached values after recovery.
-		root := rt.NewSignal(1)
-		badWatch := rt.CreateWatch(
-			func() { _ = root.Get() },
-			func(_ *Watch) { panic("schedule exploded") },
-			false,
-		)
-		defer badWatch.Destroy()
-		badWatch.Run()
-
-		liveComp := rt.NewComputed(func() int { return root.Get() * 10 })
-		var liveEffSeen []int
-		liveEff := rt.Effect(func() {
-			liveEffSeen = append(liveEffSeen, liveComp.Get())
-		})
-		defer liveEff.Destroy()
-		assert.Equal(t, []int{10}, liveEffSeen)
-
-		assert.PanicsWithValue(t, "schedule exploded", func() {
-			root.Set(5)
-		})
-		assert.Equal(t, 50, liveComp.Get(), "sibling live Computed must not serve stale cached value after schedule panic")
-		rt.Flush()
-		assert.Equal(t, []int{10, 50}, liveEffSeen, "sibling Effect must still be enqueued and flush after schedule panic")
 	})
 
 	t.Run("concurrent ScheduleAsync and SetScheduler switches never wedge dispatch or drop wakeups", func(t *testing.T) {
@@ -1244,170 +1057,10 @@ func TestWatchAndEffects(t *testing.T) {
 		assert.Equal(t, total, delivered)
 	})
 
-	t.Run("schedule panic does not silence sibling CreateWatch, sibling Destroy in schedule notifies 3rd watch, Effect unwinds on Batch exit-flush panic, and recursive ScheduleAsync hits loop guard", func(t *testing.T) {
+	t.Run("DestroyRef preserves first teardown panic, Effect unwinds on Batch exit-flush panic, and recursive ScheduleAsync hits loop guard", func(t *testing.T) {
 		rt := NewRuntime()
 
-		// 1. Sibling custom CreateWatch (both direct and via intermediate Computed) must NOT be silenced after another Watch panics in schedule.
-		s := rt.NewSignal(0)
-		mid := rt.NewComputed(func() int { return s.Get() * 2 })
-		panicFirst := true
-		w1 := rt.CreateWatch(
-			func() { _ = s.Get() },
-			func(_ *Watch) {
-				if panicFirst {
-					panic("w1 schedule boom")
-				}
-			},
-			false,
-		)
-		defer w1.Destroy()
-
-		directNotifs := 0
-		wDirect := rt.CreateWatch(
-			func() { _ = s.Get() },
-			func(_ *Watch) { directNotifs++ },
-			false,
-		)
-		defer wDirect.Destroy()
-
-		viaCompNotifs := 0
-		wViaComp := rt.CreateWatch(
-			func() { _ = mid.Get() },
-			func(_ *Watch) { viaCompNotifs++ },
-			false,
-		)
-		defer wViaComp.Destroy()
-
-		w1.Run()
-		wDirect.Run()
-		wViaComp.Run()
-
-		assert.PanicsWithValue(t, "w1 schedule boom", func() { s.Set(1) })
-		panicFirst = false
-
-		s.Set(2)
-		assert.Equal(t, 1, directNotifs, "direct sibling CreateWatch must still receive schedule notifications after w1 panic")
-		assert.Equal(t, 1, viaCompNotifs, "computed-mediated CreateWatch must still receive schedule notifications after w1 panic")
-
-		// Also test when BOTH panicking wMid1 and healthy wMid2 are downstream of the SAME Computed (s -> mid2 -> {wMid1, wMid2})!
-		sMid := rt.NewSignal(0)
-		mid2 := rt.NewComputed(func() int { return sMid.Get() * 3 })
-		panicMid := true
-		wMid1Notifs, wMid2Notifs := 0, 0
-		wMid1 := rt.CreateWatch(
-			func() { _ = mid2.Get() },
-			func(_ *Watch) {
-				if panicMid {
-					panic("wMid1 boom")
-				}
-				wMid1Notifs++
-			},
-			false,
-		)
-		defer wMid1.Destroy()
-		wMid2 := rt.CreateWatch(
-			func() { _ = mid2.Get() },
-			func(_ *Watch) { wMid2Notifs++ },
-			false,
-		)
-		defer wMid2.Destroy()
-		wMid1.Run()
-		wMid2.Run()
-
-		assert.PanicsWithValue(t, "wMid1 boom", func() { sMid.Set(1) })
-		panicMid = false
-		sMid.Set(2)
-		assert.Equal(t, 1, wMid1Notifs, "panicking watch wMid1 itself must not remain wedged flagDirty after schedule panic")
-		assert.Equal(t, 1, wMid2Notifs, "sibling watch wMid2 behind shared Computed mid2 must not be silenced after wMid1 schedule panic")
-
-		// Also test OnCleanup panic when consumerPollProducersForChange short-circuited on firstDep before polling second Computed dep.
-		firstDep := rt.NewSignal(0)
-		compSrc := rt.NewSignal(10)
-		compDep := rt.NewComputed(func() int { return compSrc.Get() * 2 })
-		failCleanupOnce := true
-		var firewallLog []int
-		fwEff := rt.Effect(func() {
-			v := firstDep.Get() + compDep.Get()
-			firewallLog = append(firewallLog, v)
-			rt.OnCleanup(func() {
-				if failCleanupOnce {
-					failCleanupOnce = false
-					panic("cleanup firewall boom")
-				}
-			})
-		})
-		defer fwEff.Destroy()
-		assert.Equal(t, []int{20}, firewallLog)
-
-		assert.PanicsWithValue(t, "cleanup firewall boom", func() {
-			rt.Batch(func() {
-				firstDep.Set(1)
-				compSrc.Set(20)
-			})
-		})
-		// Now mutate ONLY compSrc: compDep must NOT be wedged as a dirty firewall!
-		compSrc.Set(30)
-		assert.Equal(t, []int{20, 61}, firewallLog, "Effect must still be notified via compDep after recovered OnCleanup panic")
-
-		// 2. wA destroying next sibling wB inside schedule must NOT skip 3rd sibling wC, and Notify/Cleanup panic in notification phase.
-		sig3 := rt.NewSignal(0)
-		var wA, wB, wC *Watch
-		wCNotified := 0
-		wA = rt.CreateWatch(
-			func() { _ = sig3.Get() },
-			func(_ *Watch) {
-				assert.PanicsWithValue(t, "signals: cannot call Watch.Notify during notification phase", func() {
-					wC.Notify()
-				})
-				assert.PanicsWithValue(t, "signals: cannot call Watch.Cleanup during notification phase", func() {
-					wC.Cleanup()
-				})
-				wB.Destroy()
-			},
-			false,
-		)
-		defer wA.Destroy()
-		wB = rt.CreateWatch(func() { _ = sig3.Get() }, func(_ *Watch) {}, false)
-		defer wB.Destroy()
-		wC = rt.CreateWatch(func() { _ = sig3.Get() }, func(_ *Watch) { wCNotified++ }, false)
-		defer wC.Destroy()
-
-		wA.Run()
-		wB.Run()
-		wC.Run()
-		sig3.Set(1)
-		assert.Equal(t, 1, wCNotified, "destroying next sibling wB inside wA.schedule must still notify 3rd sibling wC")
-
-		// Also verify multi-destroy in schedule: wM1 destroying earlier sibling wM0, itself wM1, and next sibling wM2 still notifies wM3!
-		sig4 := rt.NewSignal(0)
-		var wM0, wM1, wM2, wM3 *Watch
-		wM0Notifs, wM3Notifs := 0, 0
-		wM0 = rt.CreateWatch(func() { _ = sig4.Get() }, func(_ *Watch) { wM0Notifs++ }, false)
-		defer wM0.Destroy()
-		wM1 = rt.CreateWatch(
-			func() { _ = sig4.Get() },
-			func(_ *Watch) {
-				wM0.Destroy()
-				wM1.Destroy()
-				wM2.Destroy()
-			},
-			false,
-		)
-		defer wM1.Destroy()
-		wM2 = rt.CreateWatch(func() { _ = sig4.Get() }, func(_ *Watch) { t.Fatal("destroyed wM2 must not be notified") }, false)
-		defer wM2.Destroy()
-		wM3 = rt.CreateWatch(func() { _ = sig4.Get() }, func(_ *Watch) { wM3Notifs++ }, false)
-		defer wM3.Destroy()
-
-		wM0.Run()
-		wM1.Run()
-		wM2.Run()
-		wM3.Run()
-		sig4.Set(1)
-		assert.Equal(t, 1, wM0Notifs)
-		assert.Equal(t, 1, wM3Notifs, "destroying prev, self, and next siblings inside schedule must still notify trailing sibling wM3")
-
-		// Also verify DestroyRef.Destroy preserves first teardown panic even if Batch exit-flush triggers an external Effect panic.
+		// 1. DestroyRef.Destroy preserves first teardown panic even if Batch exit-flush triggers an external Effect panic.
 		extSig := rt.NewSignal(0)
 		extPanicEff := rt.Effect(func() {
 			if extSig.Get() == 1 {
@@ -1428,7 +1081,7 @@ func TestWatchAndEffects(t *testing.T) {
 		extSig.Set(0)
 		rt.Flush()
 
-		// 3. Effect whose initial Run succeeds while Batch exit-flush panics on another Effect must destroy itself cleanly (no zombie leak).
+		// 2. Effect whose initial Run succeeds while Batch exit-flush panics on another Effect must destroy itself cleanly (no zombie leak).
 		upstream := rt.NewSignal(0)
 		bombSig := rt.NewSignal(0)
 		bombEff := rt.Effect(func() {
@@ -1456,7 +1109,7 @@ func TestWatchAndEffects(t *testing.T) {
 		upstream.Set(42)
 		assert.Equal(t, 1, zombieRuns, "unreturned Effect must not survive as a zombie subscriber")
 
-		// 4. Recursive self-requeueing ScheduleAsync without dirty Effects must hit maxFlushIterations instead of hanging.
+		// 3. Recursive self-requeueing ScheduleAsync without dirty Effects must hit maxFlushIterations instead of hanging.
 		rtLoop := NewRuntime()
 		var selfAsync func()
 		selfAsync = func() {

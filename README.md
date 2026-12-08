@@ -5,7 +5,9 @@
 Zero-dependency, zero-allocation, per-`Runtime` single-goroutine push-pull reactive signals for Go 1.27+ (aligned with Angular Signals' reactive graph, `LinkedSignal`, `Watch`/`Effect`, and concurrent `Resource`, with **zero mutable package-level globals**).
 
 📖 **Documentation**:
+- **[🤖 AI Coding Assistant & Debug Quick Reference (`llms.txt`)](./llms.txt)** — **Compact LLM-ready specification, mandatory `-tags=sigdebug` / `-race` debug workflow, and panic troubleshooting table for downstream projects**
 - **[Developer Guide & Architecture Manual (`docs/guide.md`)](./docs/guide.md)** — In-depth architecture, full API reference, concurrency contract, memory layout, and FAQ
+- **[Architectural Boundaries & Anti-Bloat Charter (`docs/design-boundaries.md`)](./docs/design-boundaries.md)** — Angular-aligned 11-module `<module>.go` vs. `<module>_debug.go` three-tier contract and code review charter
 - **[详细中文使用指南与架构手册 (`docs/guide.zh-CN.md`)](./docs/guide.zh-CN.md)** — 完整的中文架构原理、API 详解、并发规范、内存布局与 FAQ
 - **GoDoc Reference ([`doc.go`](./doc.go) & [`example_test.go`](./example_test.go))** — Run `go doc github.com/gradii/signals` for package documentation and runnable examples
 
@@ -132,6 +134,17 @@ for {
 }
 ```
 
-## Debug Ownership Guard (`-race` / `-tags=sigdebug`)
+## 🤖 Full-Defense Debug Mode & AI Assistant Guide (`-tags=sigdebug` / `-race`)
 
-When built with `-race` or `-tags=sigdebug`, calling `rt.BindGoroutine()` on a `Runtime`'s owning loop goroutine enables strict per-`Runtime` ownership verification: any accidental direct signal read/write from a `Resource` loader or non-owning goroutine immediately panics with `*signals.CrossGoroutineError`. In standard production builds, all guard hooks compile down to empty inlined no-ops (`0 ns`, `0 B`).
+`signals` compiles **two physically separate module implementations**: default production builds (`!race && !sigdebug`) compile 1:1 Angular-aligned zero-guard files (`0 ns`, `0 B`, full Go AST inlining), whereas **`-tags=sigdebug` or `-race`** swaps in 11 full-defense `*_debug.go` replacement modules catching cross-goroutine access, `Resource` `loader` signal access, zero-value structs, `Computed + Untrack` writes/side-effects, `Resource` `params` side-effects, read-only `EqualFn`/`String()` violations, and notification-phase hazards immediately.
+
+**Downstream projects and AI coding assistants should ALWAYS test and debug with `-tags=sigdebug` or `-race` and call `rt.BindGoroutine()` on the owning loop goroutine**:
+
+```bash
+go test -tags=sigdebug ./...                      # Full contract + goroutine ownership checks (no CGO required)
+go test -race ./...                               # Go Race Detector + full signals contract checks
+GOOS=js GOARCH=wasm go test -tags=sigdebug ./...  # Full contract checks on single-threaded WebAssembly
+go run -tags=sigdebug .                           # Local development & debugging runs
+```
+
+> 💡 **For AI Coding Assistants**: This module ships an industry-standard **[`llms.txt`](./llms.txt)** at the module root (included automatically in `$GOMODCACHE`) and documents debug flags directly in `go doc github.com/gradii/signals`. Downstream repos can also copy the 2-line rule snippet from [`llms.txt` §5](./llms.txt) into their `AGENTS.md` / `CLAUDE.md`.

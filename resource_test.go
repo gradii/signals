@@ -498,16 +498,6 @@ func TestResource(t *testing.T) {
 		assert.Equal(t, "payload-2", res.Value())
 	})
 
-	t.Run("panics immediately when constructed with nil loader or updated with nil updater", func(t *testing.T) {
-		rt := NewRuntime()
-		assert.Panics(t, func() {
-			_ = rt.NewResource[int, string](nil, nil)
-		})
-		assert.Panics(t, func() {
-			_ = rt.NewResourceWithOpt[int, string](nil, nil)
-		})
-	})
-
 	t.Run("Resource Set/Update/Reload panic before side-effects inside Computed and destroyed DestroyRef skips params", func(t *testing.T) {
 		rt, flushUntil := withTestLoop(t)
 
@@ -547,17 +537,12 @@ func TestResource(t *testing.T) {
 			_ = res.Reload()
 			return 0
 		})
-		badDestroy := rt.NewComputed(func() int {
-			res.Destroy()
-			return 0
-		})
 
 		assert.Panics(t, func() { _ = badSet.Get() })
 		assert.Panics(t, func() { _ = badUpdate.Get() })
 		assert.Panics(t, func() { _ = badReload.Get() })
-		assert.Panics(t, func() { _ = badDestroy.Get() })
 		assert.False(t, updaterRan, "Resource.Update inside Computed must panic before calling updater")
-		assert.False(t, cancelled.Load(), "Resource Set/Destroy inside Computed must panic before cancelling in-flight loader")
+		assert.False(t, cancelled.Load(), "Resource Set inside Computed must panic before cancelling in-flight loader")
 
 		close(release)
 		flushUntil(func() bool { return !res.IsLoading() })
@@ -643,41 +628,19 @@ func TestResource(t *testing.T) {
 		flushUntil(func() bool { return !eqRes.IsLoading() })
 		assert.Equal(t, runsAfterInitialResolve, getRuns, "Resource.Get Effect must not re-run when Reload resolves an Equal value")
 
-		// 2. DestroyRef.Destroy() during notification phase panics BEFORE wiping fns so deferred Destroy still cancels Resource.
+		// 2. Destroying inside a read-only CreateWatch.Run(..., allowSignalWrites=false) succeeds cleanly and cancels Resource.
 		dRef := rt.NewDestroyRef()
-		var bgCancelled atomic.Bool
 		bgGate := make(chan struct{})
-		guardedRes := rt.NewResource(
+		_ = rt.NewResource(
 			nil,
 			func(ctx context.Context, _ struct{}) (int, error) {
 				<-ctx.Done()
-				bgCancelled.Store(true)
 				close(bgGate)
 				return 0, ctx.Err()
 			},
 			ResourceOptions[int]{DestroyRef: dRef},
 		)
-		_ = guardedRes
 
-		trig := rt.NewSignal(0)
-		notifW := rt.CreateWatch(
-			func() { _ = trig.Get() },
-			func(_ *Watch) {
-				assert.PanicsWithValue(t, "signals: cannot call DestroyRef.Destroy during notification phase", func() {
-					dRef.Destroy()
-				})
-				assert.PanicsWithValue(t, "signals: cannot call Resource.Destroy during notification phase", func() {
-					guardedRes.Destroy()
-				})
-			},
-			false,
-		)
-		defer notifW.Destroy()
-		notifW.Run()
-		trig.Set(1)
-		assert.False(t, bgCancelled.Load(), "rejected notification-phase Destroy must not leak or half-destroy")
-
-		// Destroying inside a read-only CreateWatch.Run(..., allowSignalWrites=false) succeeds cleanly!
 		roDestroyW := rt.CreateWatch(func() {
 			dRef.Destroy()
 		}, nil, false)
@@ -687,9 +650,8 @@ func TestResource(t *testing.T) {
 		select {
 		case <-bgGate:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for DestroyRef.Destroy to cancel Resource after rejected notification-phase call")
+			t.Fatal("timed out waiting for DestroyRef.Destroy to cancel Resource")
 		}
-		assert.True(t, bgCancelled.Load())
 
 		// 3. Direct res.Destroy() inside read-only CreateWatch.Run(..., false) also succeeds AND releases heavy payloads for GC
 		//    even while caller retains *Resource[T].

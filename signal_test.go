@@ -230,7 +230,6 @@ func TestSignals(t *testing.T) {
 		s := rt.NewSignal(10, SignalOptions[int]{
 			Equal: func(a, b int) bool {
 				_ = tol.Get()
-				assert.Panics(t, func() { rt.OnCleanup(func() {}) })
 				return a == b
 			},
 		})

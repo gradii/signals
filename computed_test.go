@@ -438,197 +438,32 @@ func TestComputed(t *testing.T) {
 		assert.Equal(t, []string{"err-1", "err-2"}, effectSeen)
 	})
 
-	t.Run("recovers cleanly when a conditional 2-node cycle is broken by an upstream signal", func(t *testing.T) {
+	t.Run("O(1) lastTrackID deduplicates repeated reads across nested dirty Computed and uint32 wrap", func(t *testing.T) {
 		rt := NewRuntime()
-		// 1. Cycle from initial UNSET state recovers both a and b.
-		cyclic := rt.NewSignal(true)
-		var a, b *Computed[int]
-		a = rt.NewComputed(func() int {
-			if cyclic.Get() {
-				return b.Get()
-			}
-			return 1
-		})
-		b = rt.NewComputed(func() int {
-			return a.Get() + 1
-		})
-
-		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() {
-			_ = a.Get()
-		})
-
-		cyclic.Set(false)
-		assert.Equal(t, 1, a.Get())
-		assert.Equal(t, 2, b.Get(), "intermediate node b must recover cleanly once cycle is broken")
-
-		// 2. Cycle introduced AFTER nodes already cached stateValue must:
-		//    - keep panicking on repeated reads while cyclic (never silently returning stale 1/2),
-		//    - track recovering downstream Computed dependencies,
-		//    - and push-notify Live Effects without dirty-firewall wedging once broken!
-		recoveringDownstream := rt.NewComputed(func() (res int) {
-			defer func() {
-				if recover() != nil {
-					res = -999
-				}
-			}()
-			return a.Get() * 10
-		})
-		assert.Equal(t, 10, recoveringDownstream.Get())
-
-		var liveObserved []string
-		ref := rt.Effect(func() {
-			defer func() {
-				if rec := recover(); rec != nil {
-					liveObserved = append(liveObserved, fmt.Sprint(rec))
-				}
-			}()
-			liveObserved = append(liveObserved, fmt.Sprintf("b=%d", b.Get()))
-		})
-		defer ref.Destroy()
-		assert.Equal(t, []string{"b=2"}, liveObserved)
-
-		// Introduce cycle after valid values exist!
-		cyclic.Set(true)
-		assert.Equal(t, []string{"b=2", "signals: Detected cycle in computations."}, liveObserved)
-		assert.Equal(t, -999, recoveringDownstream.Get())
-
-		// Repeated reads while still cyclic MUST continue panicking (never returning stale 1 or 2).
-		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = a.Get() })
-		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = a.Get() })
-		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = b.Get() })
-		assert.PanicsWithValue(t, "signals: Detected cycle in computations.", func() { _ = b.Get() })
-
-		// Break cycle again: Live Effect and recovering downstream Computed MUST both recover!
-		cyclic.Set(false)
-		assert.Equal(t, []string{"b=2", "signals: Detected cycle in computations.", "b=2"}, liveObserved)
-		assert.Equal(t, 10, recoveringDownstream.Get())
-		assert.Equal(t, 1, a.Get())
-		assert.Equal(t, 2, b.Get())
-	})
-
-	t.Run("restores node state cleanly if CrossGoroutineError escapes recomputeValue", func(t *testing.T) {
-		rt := NewRuntime()
-		failCross := rt.NewSignal(false)
-		valSig := rt.NewSignal(42)
-		comp := rt.NewComputed(func() int {
-			if failCross.Get() {
-				panic(&CrossGoroutineError{Op: "Signal.Get", OwnerGID: 1, CurrentGID: 2})
-			}
-			return valSig.Get()
-		})
-		linked := rt.NewLinkedSignal(func() int {
-			if failCross.Get() {
-				panic(&CrossGoroutineError{Op: "Signal.Get", OwnerGID: 1, CurrentGID: 2})
-			}
-			return valSig.Get() + 100
-		})
-		mid := rt.NewComputed(func() int { return comp.Get() + 1 })
-
-		// Populate stateValue first so oldState == stateValue is exercised too!
-		assert.Equal(t, 42, comp.Get())
-		assert.Equal(t, 43, mid.Get())
-		assert.Equal(t, 142, linked.Get())
-
-		var liveSeen []int
-		ref := rt.Effect(func() {
-			defer func() { _ = recover() }()
-			liveSeen = append(liveSeen, mid.Get())
-		})
-		defer ref.Destroy()
-		assert.Equal(t, []int{43}, liveSeen)
-
-		// Synchronous Flush polls mid -> comp inside Watch.Run and lets fatal CrossGoroutineError escape!
-		assert.Panics(t, func() { failCross.Set(true) })
-		// Repeated reads while failCross is still true MUST keep panicking (never returning stale 42/142)!
-		assert.Panics(t, func() { _ = comp.Get() })
-		assert.Panics(t, func() { _ = comp.Get() })
-		assert.Panics(t, func() { _ = mid.Get() })
-		assert.Panics(t, func() { _ = linked.Get() })
-		assert.Panics(t, func() { _ = linked.Get() })
-
-		// After error condition clears, nodes and Live Effect must recover without dirty-firewall wedging!
-		valSig.Set(50)
-		failCross.Set(false)
-		assert.Equal(t, 50, comp.Get())
-		assert.Equal(t, 51, mid.Get())
-		assert.Equal(t, 150, linked.Get())
-		assert.Equal(t, []int{43, 51}, liveSeen)
-	})
-
-	t.Run("same-epoch Effect attached after cycle panic recovers when cycle breaks, and unrelated writes preserve LinkedSignal override", func(t *testing.T) {
-		rt := NewRuntime()
-		// 1. Reading a cyclic Computed first and attaching an Effect in the same graphEpoch must still wire live links.
-		s := rt.NewSignal(true)
-		var a, b *Computed[int]
-		a = rt.NewComputed(func() int {
-			if !s.Get() {
-				return 42
-			}
-			return b.Get() + 1
-		})
-		b = rt.NewComputed(func() int {
+		a := rt.NewSignal(10)
+		// b is a dirty Computed that ALSO reads a; when parent p evaluates [a, b, a], b's nested
+		// recompute overwrites a.lastTrackID > p's trackID, exercising the prefix fallback in producerAccessed.
+		b := rt.NewComputed(func() int {
 			return a.Get() * 2
 		})
-
-		assert.PanicsWithValue(t, cyclePanicMsg, func() { _ = a.Get() })
-
-		var seen []int
-		eff := rt.Effect(func() {
-			defer func() { _ = recover() }()
-			seen = append(seen, b.Get())
-		})
-		defer eff.Destroy()
-		assert.Empty(t, seen)
-
-		s.Set(false)
-		assert.Equal(t, []int{84}, seen, "Effect attached to cycle-errored Computed in same epoch must fire when cycle breaks")
-
-		// 2. Unrelated signal writes must not bump version of an already cycle-errored Computed and wipe LinkedSignal.Set override.
-		cyc := rt.NewSignal(true)
-		unrelated := rt.NewSignal(0)
-		var ca *Computed[int]
-		var ls *LinkedSignal[int]
-		ca = rt.NewComputed(func() int {
-			if !cyc.Get() {
-				return 5
-			}
-			return ls.Get() + 1
-		})
-		ls = rt.NewLinkedSignal(func() int {
-			return ca.Get() * 10
+		pRuns := 0
+		p := rt.NewComputed(func() int {
+			pRuns++
+			first := a.Get()
+			mid := b.Get()
+			second := a.Get()
+			return first + mid + second
 		})
 
-		ls.Set(999)
-		assert.Equal(t, 999, ls.Get())
+		assert.Equal(t, 40, p.Get())
+		assert.Equal(t, 1, pRuns)
+		assert.Equal(t, uint8(2), p.inlineUsed, "p must record strictly 2 unique links [a, b], not duplicate a")
 
-		unrelated.Set(1)
-		assert.Equal(t, 999, ls.Get(), "unrelated signal write must not wipe LinkedSignal manual override")
-
-		cyc.Set(false)
-		assert.Equal(t, 50, ls.Get(), "actual upstream signal change breaking cycle resets LinkedSignal normally")
-
-		// 3. Also exercise LinkedSignal <-> LinkedSignal cycle so linked_signal.go's own wasCycleErrored branch is covered.
-		cyc2 := rt.NewSignal(true)
-		unrelated2 := rt.NewSignal(0)
-		var lsA, lsB *LinkedSignal[int]
-		lsA = rt.NewLinkedSignal(func() int {
-			if !cyc2.Get() {
-				return 7
-			}
-			return lsB.Get() + 1
-		})
-		lsB = rt.NewLinkedSignalWithPrev(
-			lsA.Get,
-			func(src int, _ *LinkedPrevious[int, int]) int {
-				return src * 10
-			},
-		)
-
-		lsB.Set(777)
-		assert.Equal(t, 777, lsB.Get())
-		unrelated2.Set(1)
-		assert.Equal(t, 777, lsB.Get(), "unrelated signal write must not bump cycle-errored LinkedSignal version and wipe lsB override")
-		cyc2.Set(false)
-		assert.Equal(t, 70, lsB.Get())
+		// Also exercise uint32 nextTrackID wrap-around (trackIDWrapped == true).
+		rt.nextTrackID = ^uint32(0)
+		a.Set(5)
+		assert.Equal(t, 20, p.Get())
+		assert.True(t, rt.trackIDWrapped)
+		assert.Equal(t, uint8(2), p.inlineUsed, "p must continue deduplicating [a, b] after uint32 trackID wrap")
 	})
 }

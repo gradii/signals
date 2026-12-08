@@ -1,3 +1,5 @@
+//go:build !race && !sigdebug
+
 package signals
 
 import (
@@ -5,55 +7,52 @@ import (
 	"unsafe"
 )
 
-// EqualFn compares two signal values and reports whether they should be treated as equal.
-type EqualFn[T any] func(a, b T) bool
-
+// evalNodeEqual evaluates equality on node p without tracking reactive reads inside custom comparators
+// (aligned with Angular's primitives/signals/src/equality.ts + untracked comparator evaluation).
 func evalNodeEqual[T any](p *producerNode, eq EqualFn[T], a, b T) bool {
 	if eq != nil {
-		prevConsumer, prevWatch := p.rt.pauseReactiveContext()
-		defer p.rt.resumeReactiveContext(prevConsumer, prevWatch)
+		prev := p.rt.setActiveConsumer(nil)
+		defer p.rt.setActiveConsumer(prev)
 		return eq(a, b)
 	}
 	if p.hasFlag(flagComparable) {
-		return comparableEqual(a, b)
+		return comparableEqualWithFlag(p.hasFlag(flagFloat), a, b)
 	}
 	return defaultFallbackEqual(a, b)
 }
 
-// comparableEqual matches Go's `==` on strictly comparable types while also treating
-// IEEE-754 float32/float64 NaN values (including defined float types) as equal to NaN,
-// aligned with Angular's Object.is.
-func comparableEqual[T any](a, b T) bool {
+// comparableEqualWithFlag matches Go's `==` on strictly comparable types in O(1) with zero reflection,
+// while also treating IEEE-754 float32/float64 NaN values (including defined float types) as equal to NaN,
+// aligned with Angular's Object.is in defaultEquals.
+func comparableEqualWithFlag[T any](isFloat bool, a, b T) bool {
 	if any(a) == any(b) {
 		return true
 	}
-	switch av := any(a).(type) {
-	case float64:
-		bv := any(b).(float64)
-		return av != av && bv != bv
-	case float32:
-		bv := any(b).(float32)
-		return av != av && bv != bv
+	if !isFloat {
+		return false
 	}
-	switch reflect.TypeFor[T]().Kind() {
-	case reflect.Float64:
+	if unsafe.Sizeof(a) == 8 {
 		av := *(*float64)(unsafe.Pointer(&a))
 		bv := *(*float64)(unsafe.Pointer(&b))
 		return av != av && bv != bv
-	case reflect.Float32:
-		av := *(*float32)(unsafe.Pointer(&a))
-		bv := *(*float32)(unsafe.Pointer(&b))
-		return av != av && bv != bv
 	}
-	return false
+	av := *(*float32)(unsafe.Pointer(&a))
+	bv := *(*float32)(unsafe.Pointer(&b))
+	return av != av && bv != bv
 }
 
-func isStrictlyComparableType[T any]() bool {
-	return isStrictlyComparable(reflect.TypeFor[T]())
+func typeComparabilityFlags[T any]() nodeFlags {
+	t := reflect.TypeFor[T]()
+	if !isStrictlyComparable(t) {
+		return flagNone
+	}
+	k := t.Kind()
+	if k == reflect.Float32 || k == reflect.Float64 {
+		return flagComparable | flagFloat
+	}
+	return flagComparable
 }
 
-// isStrictlyComparable reports whether values of type t can always be compared with `==`
-// without risking a runtime panic on uncomparable dynamic interface payloads.
 func isStrictlyComparable(t reflect.Type) bool {
 	if t == nil {
 		return false
