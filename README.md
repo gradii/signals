@@ -95,7 +95,7 @@ Each `*signals.Runtime` follows a strict **single-goroutine ownership contract**
 
 1. **Never** call `Get()`, `Set()`, `Update()`, `rt.Effect()`, or `rt.Flush()` on a `Runtime` directly from another goroutine.
 2. **Reading in background goroutines**: read plain Go values on `rt`'s owning goroutine first (or inside a `Resource` `params` function) and pass those plain values into the worker goroutine.
-3. **Writing from background goroutines**: use `rt.NewResource` or enqueue a callback via `rt.ScheduleAsync(func() { sig.Set(val) })`, which executes safely on the owning goroutine when `rt.Flush()` runs.
+3. **Writing from background goroutines**: use `rt.NewResource` or enqueue a callback via `rt.ScheduleAsync(func() { sig.Set(val) })`, which executes safely on the owning goroutine when `rt.Flush()` runs (note: `Scheduler` is invoked on the posting background goroutine solely to send a thread-safe wakeup notification — never call `flush()` synchronously inside `Scheduler` from a background goroutine; see [`docs/guide.md` §2.7](./docs/guide.md#27-batch-flush--setscheduler-five-standard-flushing-patterns) for all 5 flushing patterns).
 
 ```go
 wake := make(chan struct{}, 1)

@@ -19,7 +19,7 @@
    - [`LinkedSignal`：随上游自动重置的可写派生信号](#24-linkedsignal随上游自动重置的可写派生信号)
    - [`Effect`、`OnCleanup`、`DestroyRef` 与底层 `CreateWatch`](#25-effectoncleanupdestroyref-与底层-createwatch)
    - [`Untrack` 与 `UntrackDo`：无追踪读取](#26-untrack-与-untrackdo无追踪读取)
-   - [`Batch`、`Flush` 与 `SetScheduler`：批量合并与帧调度](#27-batchflush-与-setscheduler批量合并与帧调度)
+   - [`Batch`、`Flush` 与 `SetScheduler`：五种刷新用法全解](#27-batchflush-与-setscheduler五种刷新用法全解)
 3. [并发模型与跨 Goroutine 编程规范](#3-并发模型与跨-goroutine-编程规范)
    - [`Runtime` 级单协程所有权契约与 API 协程安全速查表](#31-runtime-级单协程所有权契约与-api-协程安全速查表)
    - [后台 Goroutine 如何安全读取状态](#32-后台-goroutine-如何安全读取状态)
@@ -297,12 +297,36 @@ rt.Effect(func() {
 > - `rt.Untrack` / `rt.UntrackDo` **只关闭“信号依赖追踪”**（`rt.activeConsumer = nil`），**刻意保留当前正在运行的 `Effect` / `Watch` 作用域**（`rt.executingWatch`），从而保证在 `rt.Effect` 的 `rt.UntrackDo` 块内部调用 `rt.OnCleanup(fn)` 依然能正常注册到外层 `Effect`。
 > - Angular 采用局部传参 `effect((onCleanup) => ...)`，外部比较器（如 `equal`）从词法作用域上拿不到 `onCleanup`，因此单靠 `untracked(...)` 就够了；而本库将 `rt.OnCleanup(fn)` 暴露在 `*Runtime` 上，因此节点级配置与运行时回调（`EqualFn`、`LinkedSignalOptions.Set`、`DestroyRef` 销毁、清理函数执行、所属协程触发的 `SetScheduler` 回调、`ScheduleAsync` 信箱消费）内部统一使用 `rt.pauseReactiveContext()` **同时清空 `rt.activeConsumer` 与 `rt.executingWatch`**——防止比较器或钩子中误调 `rt.OnCleanup` 时偷偷挂到调用方 `Effect` 上，而是立即触发 panic。
 
-### 2.7 `Batch`、`Flush` 与 `SetScheduler`：批量合并与帧调度
+### 2.7 `Batch`、`Flush` 与 `SetScheduler`：五种刷新用法全解
 
-#### 默认模式（同步自动刷新）
-当未设置自定义调度器（`rt.SetScheduler(nil)`，默认状态）且不在 `rt.Batch` 内时，每次 `Signal.Set` 改变值后都会立即在返回前自动执行 `rt.Flush()`，因此紧接着读取任何 `Effect` 产生的副作用结果都是立即可见的。
+`rt.Flush()` 的职责只有两件事：**① 排空后台 `ScheduleAsync` / `Resource` 投递进信箱的回调；② 按 FIFO 波次跑完所有脏 `Effect` 直至全图静止（Quiescent）**。
 
-若要一次性修改多个关联 `Signal` 而只让下游 `Effect` 刷新一次，使用 `rt.Batch`（支持任意层嵌套，仅在最外层 `Batch` 退出时统一触发一次刷新）：
+根据你的程序形态，`rt.Flush()` 一共有 **5 种标准用法**：
+
+| 场景 | `Scheduler` 配置 | 是否需要手动调 `rt.Flush()`？ | 适用程序形态 |
+| --- | --- | --- | --- |
+| **用法 1：纯单协程同步模式** | 不传（默认 `nil`） | **不需要**（每次 `Set` 自动刷） | 纯同步状态计算、CLI、普通单测 |
+| **用法 2：批量合并多次写入** | 不传（或任意模式） | **不需要**（`rt.Batch` 退出自动刷） | 同时修改多个关联 Signal 避免中间态重复跑 Effect |
+| **用法 3：门铃唤醒事件循环** | 非阻塞写 `wakeCh` | **主循环 `select` 中写 1 次** | 使用了 `Resource` / `ScheduleAsync` 的服务、Actor、TUI |
+| **用法 4：固定帧率（Tick）驱动** | 空函数 `func(_ func()) {}` | **每帧 Tick 开头固定调 1 次** | 60/120 FPS 游戏主循环（如 Ebitengine）、固定帧渲染器 |
+| **用法 5：宿主主线程队列托管** | 投递至宿主队列（如 `queueMicrotask`） | **宿主事件循环自动回调 `rt.Flush()`** | 浏览器 WebAssembly、自带 `RunOnMain` 队列的原生 GUI |
+
+---
+
+#### 用法 1：纯单协程默认模式（同步自动刷新，零配置）
+当没有后台协程（不使用 `Resource` / `ScheduleAsync`）且未配置 `Scheduler` 时，每次 `Signal.Set` / `Update` 改变值后都会在返回前**自动同步执行 `rt.Flush()`**，副作用立即可见：
+
+```go
+rt := signals.NewRuntime() // 默认模式：无需配置 Scheduler，也无需手动调用 rt.Flush()
+count := rt.NewSignal(0)
+rt.Effect(func() {
+    fmt.Println("count =", count.Get())
+})
+count.Set(1) // 返回前已自动完成 Flush，立刻打印 "count = 1"
+```
+
+#### 用法 2：同协程批量合并写入（`rt.Batch`）
+若要一次性修改多个关联 `Signal` 而只让下游 `Effect` 刷新 1 次，使用 `rt.Batch`（支持任意层嵌套，仅在最外层 `Batch` 退出时统一触发一次刷新或调度唤醒）：
 
 ```go
 rt.Batch(func() {
@@ -312,17 +336,16 @@ rt.Batch(func() {
 }) // 此处该 rt 上所有脏 Effect 与期间到达的异步信箱仅合并执行 1 轮！
 ```
 
-#### 帧循环 / 事件循环接管模式（`RuntimeOptions.Scheduler` / `rt.SetScheduler` + `rt.Flush`）
-在真实 GUI、TUI（如 BubbleTea）、WebAssembly 或游戏引擎中，可在创建 `Runtime` 时通过 `signals.RuntimeOptions{Scheduler: ...}`（或运行时调用 `rt.SetScheduler`）注册唤醒钩子，将同一帧内的所有 Signal 写入与后台任务回调全部合并到帧末统一执行一次 `rt.Flush()`：
+#### 用法 3：事件驱动“门铃唤醒”模式（`chan` + 主循环 `rt.Flush()` —— 并发异步最常用）
+当使用了 `Resource` 或 `ScheduleAsync` 时，后台任务随时可能完成；平时没有事件时主协程阻塞休眠（`0` CPU 空转），收到门铃通知后由主协程亲自调用 `rt.Flush()`：
 
 ```go
 // onSchedule 在每个待刷新周期只会触发【一次】（带代数的原子合并），直到 rt.Flush() 被调用后才重新武装；
-// 并发契约：当使用 ScheduleAsync 或 Resource 时，onSchedule 会直接在发起投递的后台 Goroutine 上被调用，
-// 因此 onSchedule 必须并发安全（如非阻塞写缓冲 channel），且严禁在后台协程的 onSchedule 中同步调用 flush()！
 // 传给回调的 flush 函数在 NewRuntime() 时一次性预绑定（每次唤醒 0 闭包分配！）。
 wakeCh := make(chan struct{}, 1)
 rt := signals.NewRuntime(signals.RuntimeOptions{
-    Scheduler: func(flush func()) {
+    Scheduler: func(_ func()) {
+        // “按门铃”：非阻塞发信号，若管道里已经有未读信号则直接合并跳过
         select {
         case wakeCh <- struct{}{}:
         default:
@@ -330,7 +353,7 @@ rt := signals.NewRuntime(signals.RuntimeOptions{
     },
 })
 
-// 在该 rt 所属协程的事件循环中：
+// 在该 rt 所属主协程的事件循环中（全程序只需写这 1 处 rt.Flush()）：
 for {
     select {
     case <-wakeCh:
@@ -339,6 +362,44 @@ for {
         return
     }
 }
+```
+
+> [!WARNING]
+> **为什么有后台任务时，不能在 `Scheduler` 里直接写 `flush()`（或为什么默认不自动跨协程 `Flush`）？**
+> 请注意**是谁在执行 `Scheduler` 函数体**：当 `Resource` 的后台 `loader` 协程（例如 Goroutine 99）加载完毕投递结果时，**`Scheduler` 回调是直接在 Goroutine 99 上被调用的**！
+> - 如果在 `Scheduler` 里直接调用 `flush()`，就等于让**后台 Goroutine 99 直接闯入无锁响应式图执行 `rt.Flush()`**，与正在读写的主 Goroutine 1 发生严重的数据竞争（开启 `-race` 或 `rt.BindGoroutine()` 时会立即抛出 `*CrossGoroutineError` panic）。
+> - Go 语言中没有任何机制能让 Goroutine 99 强行借用 Goroutine 1 的栈去跑代码，因此 `Scheduler` 只能负责**“跨协程安全地按门铃（发 channel / 投递事件）”**，真正执行 `rt.Flush()` 的永远必须是 `rt` 所属的主协程自己。
+
+#### 用法 4：固定帧率游戏 / 渲染器模式（每帧 Tick 主动调用 `rt.Flush()`）
+在 60/120 FPS 游戏循环中，主协程本来就在按固定节奏每 16.6ms 跑一帧，甚至不需要 `wakeCh`——只需注册一个空 `Scheduler` 关掉 `Signal.Set` 的立即同步刷新，然后在每帧开头统一调一次 `rt.Flush()` 即可把整帧内的输入变更与后台 `Resource` 结果一次性结算完：
+
+```go
+rt := signals.NewRuntime(signals.RuntimeOptions{
+    // 关闭每次 Set 时的立即同步 Flush，把所有变更攒到帧循环统一结算
+    Scheduler: func(_ func()) {},
+})
+
+// 游戏引擎每帧回调（始终在游戏主协程执行）：
+func (g *Game) Update() error {
+    handlePlayerInput(g) // 帧内任意多次 Signal.Set 都只打脏标记，不重复跑 Effect
+    rt.Flush()           // 每帧固定结算 1 次（同时收割本帧已完成的后台 Resource / ScheduleAsync）
+    return nil
+}
+```
+
+#### 用法 5：宿主框架主线程事件队列托管（WASM 浏览器 / 原生 GUI）
+在浏览器 WebAssembly（`GOOS=js GOARCH=wasm`）或带有主线程派发队列（如 `ui.QueueMain(flush)`）的 GUI 框架中，宿主本身已经帮你写好了主事件循环——你只需在 `Scheduler` 中把刷新动作投递进宿主的微任务或下一帧回调即可：
+
+```go
+rt := signals.NewRuntime()
+flushJS := js.FuncOf(func(_ js.Value, _ []js.Value) any {
+    rt.Flush()
+    return nil
+})
+rt.SetScheduler(func(_ func()) {
+    // 浏览器会在当前事件回调结束后，自动在主线程微任务队列调用 flushJS -> rt.Flush()
+    js.Global().Call("queueMicrotask", flushJS)
+})
 ```
 
 > **Panic 无损恢复与自动重唤醒保证**：如果在 `rt.Flush()` 过程中排在第 1 个的 `Effect` 或 `ScheduleAsync` 回调发生了 panic 并被主循环 `recover()` 捕获，同批次排在第 2、第 3 个尚未执行的 `Effect` 和后台投递**绝不会丢失或卡死**——它们会按原 FIFO 顺序完整归还至 `rt` 队列头部，且若配置了调度器会自动补发下一帧唤醒通知。若存在死循环互写，`rt.Flush()` 超过 `100,000` 轮迭代后会自动抛出 `"signals: possible infinite effect update loop detected"`。

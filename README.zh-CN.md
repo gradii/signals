@@ -95,7 +95,7 @@ func main() {
 
 1. **严禁**在非所属的后台 Goroutine 中直接调用某个 `Runtime` 的 `Get()`、`Set()`、`Update()`、`rt.Effect()` 或 `rt.Flush()`。
 2. **后台协程读取状态**：先在 `rt` 所属主协程读取出普通 Go 值快照（或通过 `Resource` 的 `params` 函数获取），再将普通值传给后台 Goroutine。
-3. **后台协程写回状态**：使用 `rt.NewResource`，或通过 `rt.ScheduleAsync(func() { sig.Set(val) })` 投递进该 `rt` 的线程安全信箱，由所属主协程调用 `rt.Flush()` 统一消费。
+3. **后台协程写回状态**：使用 `rt.NewResource`，或通过 `rt.ScheduleAsync(func() { sig.Set(val) })` 投递进该 `rt` 的线程安全信箱，由所属主协程调用 `rt.Flush()` 统一消费（注意：`Scheduler` 回调会在发起投递的后台协程上被调用，仅用于线程安全地“按门铃”，切勿在后台协程的 `Scheduler` 内直接同步调用 `flush()`；完整的 5 种刷新模式详见 [`docs/guide.zh-CN.md` §2.7](./docs/guide.zh-CN.md#27-batchflush-与-setscheduler五种刷新用法全解)）。
 
 ```go
 wake := make(chan struct{}, 1)

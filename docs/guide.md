@@ -19,7 +19,7 @@
    - [`LinkedSignal`: Writable Derived Signals](#24-linkedsignal-writable-derived-signals)
    - [`Effect`, `OnCleanup`, `DestroyRef`, & Low-Level `CreateWatch`](#25-effect-oncleanup-destroyref--low-level-createwatch)
    - [`Untrack` & `UntrackDo`: Non-Reactive Reads](#26-untrack--untrackdo-non-reactive-reads)
-   - [`Batch`, `Flush`, & `SetScheduler`: Coalescing & Frame Loops](#27-batch-flush--setscheduler-coalescing--frame-loops)
+   - [`Batch`, `Flush`, & `SetScheduler`: Five Standard Flushing Patterns](#27-batch-flush--setscheduler-five-standard-flushing-patterns)
 3. [Concurrency Model & Cross-Goroutine Patterns](#3-concurrency-model--cross-goroutine-patterns)
    - [Per-`Runtime` Single-Goroutine Ownership Contract & Thread-Safety Matrix](#31-per-runtime-single-goroutine-ownership-contract--thread-safety-matrix)
    - [Reading Reactive State for Background Work](#32-reading-reactive-state-for-background-work)
@@ -297,33 +297,55 @@ rt.Effect(func() {
 > - `rt.Untrack` / `rt.UntrackDo` **only disables signal dependency tracking** (`rt.activeConsumer = nil`) while **keeping the current `Effect` / `Watch` scope (`rt.executingWatch`) active**, so calling `rt.OnCleanup(fn)` inside an `rt.UntrackDo` block within an `rt.Effect` still works as expected.
 > - In Angular, `effect((onCleanup) => ...)` passes `onCleanup` as a local parameter, so external hooks like `equal` cannot access it lexically and `untracked(...)` alone is sufficient. Because `signals` exposes `rt.OnCleanup(fn)` as a method on `*Runtime`, node-level and runtime callbacks (`EqualFn`, `LinkedSignalOptions.Set`, `DestroyRef` teardowns, cleanup execution, owner-goroutine `SetScheduler` wakeups, and `ScheduleAsync` inbox draining) use internal `rt.pauseReactiveContext()` to clear **both** `rt.activeConsumer` and `rt.executingWatch` — ensuring accidental `rt.OnCleanup` calls inside comparators or hooks panic immediately instead of silently attaching to a caller `Effect`.
 
-### 2.7 `Batch`, `Flush`, & `SetScheduler`: Coalescing & Frame Loops
+### 2.7 `Batch`, `Flush`, & `SetScheduler`: Five Standard Flushing Patterns
 
-#### Default Mode (Synchronous Auto-Flush)
-When no custom scheduler is installed (`rt.SetScheduler(nil)`, the default) and outside `rt.Batch`, every state-changing `Signal.Set` automatically runs `rt.Flush()` before returning, making side-effects immediately observable.
+`rt.Flush()` performs two jobs in order: **① drains pending background `ScheduleAsync` / `Resource` callbacks from `rt`'s inbox; ② executes all dirty `Effect`s in FIFO waves until the graph is quiescent**.
 
-Use `rt.Batch` (nestable to arbitrary depth) to coalesce multiple writes on `rt` into a single flush at the exit of the outermost `Batch`:
+Depending on your application architecture, there are **5 standard patterns** for driving `rt.Flush()`:
+
+| Pattern | `Scheduler` Configuration | Manual `rt.Flush()` Needed? | Typical Application Type |
+| --- | --- | --- | --- |
+| **1. Pure Single-Goroutine Sync** | Omit (`nil` default) | **No** (auto-flushes on every `Set`) | Synchronous domain logic, CLI tools, unit tests |
+| **2. Coalesced Multi-Signal Writes** | Omit (or any mode) | **No** (`rt.Batch` flushes on exit) | Updating several related signals atomically |
+| **3. Channel Wakeup Event Loop** | Non-blocking send to `wakeCh` | **Write once in owner `select` loop** | Servers, Actors, TUIs using `Resource` / `ScheduleAsync` |
+| **4. Fixed-Rate Frame / Game Tick** | No-op `func(_ func()) {}` | **Call once per frame tick** | 60/120 FPS game loops (e.g. Ebitengine), fixed-tick renderers |
+| **5. Host Main-Thread Queue** | Enqueue onto host loop (e.g. `queueMicrotask`) | **Host loop invokes `rt.Flush()`** | Browser WebAssembly, native GUI toolkits (`RunOnMain`) |
+
+---
+
+#### Pattern 1: Pure Single-Goroutine Default Mode (Synchronous Auto-Flush)
+When you have no background goroutines (no `Resource` / `ScheduleAsync`) and no custom `Scheduler` installed, every state-changing `Signal.Set` / `Update` **automatically runs `rt.Flush()` before returning**, making side-effects immediately observable:
+
+```go
+rt := signals.NewRuntime() // Default mode: no Scheduler and no manual rt.Flush() required
+count := rt.NewSignal(0)
+rt.Effect(func() {
+    fmt.Println("count =", count.Get())
+})
+count.Set(1) // Auto-flushes before returning; immediately prints "count = 1"
+```
+
+#### Pattern 2: Coalescing Same-Goroutine Writes (`rt.Batch`)
+Use `rt.Batch` (nestable to arbitrary depth) to mutate multiple related signals and run downstream `Effect`s only once at the exit of the outermost `Batch`:
 
 ```go
 rt.Batch(func() {
     x.Set(10)
     y.Set(20)
     z.Set(30)
-}) // Dirty Effects and any async inbox items on rt flush once here!
+}) // Dirty Effects and any async inbox items on rt flush (or notify Scheduler) once here!
 ```
 
-#### Frame / Event-Loop Driven Mode (`RuntimeOptions.Scheduler` / `rt.SetScheduler` + `rt.Flush`)
-In GUI toolkits, TUIs, WebAssembly apps, or game engines, install a scheduler hook (either at construction via `signals.RuntimeOptions{Scheduler: ...}` or dynamically via `rt.SetScheduler`) to coalesce all same-frame signal writes and background completions into one `rt.Flush()` call per frame/tick:
+#### Pattern 3: Event-Driven "Doorbell" Loop (`chan` + `rt.Flush()` — Most Common for Async I/O)
+When using `Resource` or `ScheduleAsync`, background goroutines can finish at any moment. Your owning goroutine sleeps at `0` CPU when idle and runs `rt.Flush()` whenever the buffered wakeup channel ("doorbell") rings:
 
 ```go
 // onSchedule fires at most ONCE per pending cycle (atomic generation-tagged coalescing) until rt.Flush() runs.
-// Concurrency contract: when ScheduleAsync or Resource is used, onSchedule may be invoked directly on the
-// calling background goroutine — it MUST be goroutine-safe (e.g. non-blocking channel send) and MUST NOT call
-// flush() synchronously from a background goroutine.
 // Note: flush passed to onSchedule is pre-bound once at NewRuntime() (0 closure allocs per wakeup!).
 wakeCh := make(chan struct{}, 1)
 rt := signals.NewRuntime(signals.RuntimeOptions{
-    Scheduler: func(flush func()) {
+    Scheduler: func(_ func()) {
+        // "Ring the doorbell": non-blocking send; coalesces if a wakeup is already buffered
         select {
         case wakeCh <- struct{}{}:
         default:
@@ -331,7 +353,7 @@ rt := signals.NewRuntime(signals.RuntimeOptions{
     },
 })
 
-// Inside rt's owning goroutine event loop:
+// Inside rt's owning goroutine event loop (the ONLY place you write rt.Flush()):
 for {
     select {
     case <-wakeCh:
@@ -340,6 +362,44 @@ for {
         return
     }
 }
+```
+
+> [!WARNING]
+> **Why can't `Scheduler` just call `flush()` directly when `Resource` or `ScheduleAsync` is used?**
+> Pay attention to **which goroutine executes `Scheduler`**: when a `Resource` background `loader` goroutine (say Goroutine 99) finishes and posts its result, **`Scheduler` is invoked directly on Goroutine 99**!
+> - If `Scheduler` called `flush()` synchronously (`Scheduler: func(flush func()) { flush() }`), **background Goroutine 99 would execute `rt.Flush()` directly on your lock-free graph**, racing against your owning Goroutine 1 (and immediately panicking with `*CrossGoroutineError` under `-race` or `rt.BindGoroutine()`).
+> - In Go, Goroutine 99 cannot hijack Goroutine 1's call stack remotely. Therefore, `Scheduler` must only **ring a thread-safe doorbell** (e.g., send to `wakeCh` or post to a UI main-thread queue), while `rt`'s owning goroutine is the sole goroutine that executes `rt.Flush()`.
+
+#### Pattern 4: Fixed-Rate Game / Render Tick (Polling `rt.Flush()` Once per Frame)
+In a 60/120 FPS game loop where the main goroutine already ticks every 16.6ms, you don't even need a wakeup channel: install a no-op `Scheduler` to disable eager per-`Set` flushing, and call `rt.Flush()` once per frame tick to settle all input mutations and completed background `Resource` loads together:
+
+```go
+rt := signals.NewRuntime(signals.RuntimeOptions{
+    // Suppress immediate auto-flush on Signal.Set; defer everything to the frame tick
+    Scheduler: func(_ func()) {},
+})
+
+// Called every frame on the game's main goroutine:
+func (g *Game) Update() error {
+    handlePlayerInput(g) // Multiple Signal.Set calls only mark dirty flags without running Effects mid-frame
+    rt.Flush()           // Settles all async deliveries + dirty Effects once per frame
+    return nil
+}
+```
+
+#### Pattern 5: Host Main-Thread Event Queue (Browser WASM / Native GUI Toolkits)
+In browser WebAssembly (`GOOS=js GOARCH=wasm`) or GUI toolkits with a built-in main-thread dispatch queue (such as `ui.QueueMain(flush)`), the host runtime already owns the event loop — simply enqueue `rt.Flush` onto the host's microtask or frame queue:
+
+```go
+rt := signals.NewRuntime()
+flushJS := js.FuncOf(func(_ js.Value, _ []js.Value) any {
+    rt.Flush()
+    return nil
+})
+rt.SetScheduler(func(_ func()) {
+    // Browser invokes flushJS -> rt.Flush() on the main event loop at the end of the current task
+    js.Global().Call("queueMicrotask", flushJS)
+})
 ```
 
 > **Panic-Safe Queue Preservation & Auto-Rewake**: If the first `Effect` or `ScheduleAsync` callback inside `rt.Flush()` panics and your event loop `recover()`s it, remaining unexecuted `Effect`s and inbox deliveries in that batch are **never lost or zombied** — they are restored to the head of `rt`'s queue in exact FIFO order, and `rt`'s scheduler is automatically re-notified for the next tick. Runaway self-triggering cycles exceeding `100,000` flush iterations panic with `"signals: possible infinite effect update loop detected"`.
