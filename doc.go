@@ -97,9 +97,9 @@
 //	go test -race ./...
 //	GOOS=js GOARCH=wasm go test -tags=sigdebug ./...
 //
-// Calling [Runtime.BindGoroutine] (with defer [Runtime.UnbindGoroutine]) on the
-// owning loop goroutine pins strict per-Runtime goroutine ownership under
-// -tags=sigdebug or -race (panicking with [*CrossGoroutineError] on violations)
-// while compiling to an empty no-op in production builds. See llms.txt in the
-// module root for a compact AI coding assistant reference.
+// In -tags=sigdebug or -race builds, the first goroutine to invoke any reactive
+// operation on a [Runtime] is automatically and permanently locked in as its
+// sole legal owner via atomic CAS (panicking with [*CrossGoroutineError] on any
+// cross-goroutine violation, with zero boilerplate calls required). See
+// llms.txt in the module root for a compact AI coding assistant reference.
 package signals

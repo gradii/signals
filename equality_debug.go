@@ -12,8 +12,7 @@ import (
 func evalNodeEqual[T any](p *producerNode, eq EqualFn[T], a, b T) bool {
 	if eq != nil {
 		rt := p.rt
-		rt.enterGoroutine("EqualFn", p.debugName)
-		defer rt.leaveGoroutine()
+		rt.checkGoroutine("EqualFn", p.debugName)
 		var out bool
 		rt.withHookScope("EqualFn", true, func() {
 			out = eq(a, b)

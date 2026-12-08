@@ -16,7 +16,7 @@ type Signal[T any] struct {
 
 func (s *Signal[T]) mustInit() {
 	if s == nil || s.rt == nil {
-		panic("signals: cannot use nil or zero-value Signal; construct via Runtime.NewSignal")
+		panicContract("signals: cannot use nil or zero-value Signal; construct via Runtime.NewSignal")
 	}
 }
 
@@ -49,8 +49,7 @@ func (s *Signal[T]) Get() T {
 func (s *Signal[T]) Set(newValue T) {
 	s.mustInit()
 	rt := s.rt
-	rt.enterGoroutine("Signal.Set", s.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Signal.Set", s.debugName)
 	rt.assertWritesAllowed()
 
 	if evalNodeEqual(&s.producerNode, s.equal, s.value, newValue) {
@@ -67,11 +66,10 @@ func (s *Signal[T]) Set(newValue T) {
 func (s *Signal[T]) Update(updater func(current T) T) {
 	s.mustInit()
 	if updater == nil {
-		panic("signals: Signal.Update updater cannot be nil")
+		panicContract("signals: Signal.Update updater cannot be nil")
 	}
 	rt := s.rt
-	rt.enterGoroutine("Signal.Update", s.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Signal.Update", s.debugName)
 	rt.assertWritesAllowed()
 
 	s.Set(updater(s.value))
@@ -92,8 +90,7 @@ func (s *Signal[T]) String() string {
 
 func (s *Signal[T]) formatWithScope(scope string) string {
 	rt := s.rt
-	rt.enterGoroutine(scope, s.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine(scope, s.debugName)
 	var out string
 	rt.withHookScope(scope, true, func() {
 		if s.debugName != "" {

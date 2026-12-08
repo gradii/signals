@@ -14,4 +14,4 @@
   - `rt.CreateWatch` (`Watch`), `rt.Effect` (`*EffectRef`), `rt.OnCleanup`, `rt.NewDestroyRef` (`*DestroyRef`), `rt.Untrack[T]`, `rt.UntrackDo`
   - `rt.Batch`, `rt.Flush`, `rt.SetScheduler`, and thread-safe per-Runtime `rt.ScheduleAsync` double-buffered inbox
   - `rt.NewResource[R, T]` / `rt.NewResourceWithOpt[R, T]` (`Resource[T]`, `ReadonlyResource[T]`) with automatic `context.Context` cancellation and lazy projection `Computed`s
-  - Zero-cost production no-op / `-race` & `-tags=sigdebug` per-Runtime ownership guard (`rt.BindGoroutine`, `rt.UnbindGoroutine`, `CrossGoroutineError`)
+  - Dual-source production (`*.go`, zero debug overhead) vs. `-race` / `-tags=sigdebug` (`*_debug.go`) full-defense contract & automatic first-use per-Runtime goroutine ownership guard (`CrossGoroutineError`)

@@ -366,7 +366,7 @@ for {
 > [!WARNING]
 > **为什么有后台任务时，不能在 `Scheduler` 里直接写 `flush()`（或为什么默认不自动跨协程 `Flush`）？**
 > 请注意**是谁在执行 `Scheduler` 函数体**：当 `Resource` 的后台 `loader` 协程（例如 Goroutine 99）加载完毕投递结果时，**`Scheduler` 回调是直接在 Goroutine 99 上被调用的**！
-> - 如果在 `Scheduler` 里直接调用 `flush()`，就等于让**后台 Goroutine 99 直接闯入无锁响应式图执行 `rt.Flush()`**，与正在读写的主 Goroutine 1 发生严重的数据竞争（开启 `-race` 或 `rt.BindGoroutine()` 时会立即抛出 `*CrossGoroutineError` panic）。
+> - 如果在 `Scheduler` 里直接调用 `flush()`，就等于让**后台 Goroutine 99 直接闯入无锁响应式图执行 `rt.Flush()`**，与正在读写的主 Goroutine 1 发生严重的数据竞争（开启 `-race` 或 `-tags=sigdebug` 时会立即抛出 `*CrossGoroutineError` panic）。
 > - Go 语言中没有任何机制能让 Goroutine 99 强行借用 Goroutine 1 的栈去跑代码，因此 `Scheduler` 只能负责**“跨协程安全地按门铃（发 channel / 投递事件）”**，真正执行 `rt.Flush()` 的永远必须是 `rt` 所属的主协程自己。
 
 #### 用法 4：固定帧率游戏 / 渲染器模式（每帧 Tick 主动调用 `rt.Flush()`）
@@ -528,28 +528,19 @@ searchRes := rt.NewResourceWithOpt(
 
 ## 4. 调试期单协程所有权与契约校验（`-race` / `-tags=sigdebug`）
 
-为了在保持生产构建像 Angular Signals 一样极简（零空桩调用、零空 `defer`、不消耗 Go AST 内联预算）的同时，在开发与 CI 阶段彻底拦截所有 API 误用，`signals` 对齐 Angular 模块划分（`runtime`、`equality`、`graph`、`signal`、`computed`、`linked_signal`、`untracked`、`watch`、`effect`、`resource`），采用**10 组按模块物理隔离的 `<module>.go` 与 `<module>_debug.go` 双源码替代架构**（公共类型与错误位于 `api.go` / `errors.go`，详见 [《架构边界与防膨胀设计宪章》](./design-boundaries.zh-CN.md)）：
+为了在保持生产构建像 Angular Signals 一样极简（零空桩调用、零空 `defer`、不消耗 Go AST 内联预算）的同时，在开发与 CI 阶段彻底拦截所有 API 误用，`signals` 对齐 Angular 模块划分（`api`、`runtime`、`equality`、`graph`、`signal`、`computed`、`linked_signal`、`untracked`、`watch`、`effect`、`resource`），采用 **11 组按模块物理隔离的 `<module>.go` 与 `<module>_debug.go` 双源码替代架构**（公共错误位于 `errors.go`，详见 [《架构边界与防膨胀设计宪章》](./design-boundaries.zh-CN.md)）：
 
-- **生产默认编译（10 个 `<module>.go`，`!race && !sigdebug`）**：编译纯净零桩版源码，`Runtime` 不含任何调试字段，`rt.BindGoroutine()` 为空操作，热路径 **`0 ns`、`0 B`、`0 AST 调试节点`**。
-- **开启 `-race`（如 `go test -race`）或 `-tags=sigdebug`（10 个 `<module>_debug.go`）**：自动切换编译全量契约防御版替代源码！同时激活**按 `Runtime` 独立隔离**的协程所有权校验，以及对 `Computed+Untrack` 内写信号/调生命周期、`Resource` `params` 内创建嵌套 `Resource`/`Effect`/写信号、`EqualFn`/`String()`/`Scheduler`/`DestroyRef` 内误调 `OnCleanup`（或在 `EqualFn`/`String()` 内偷写信号）的全量强断言。在单线程 `GOOS=js GOARCH=wasm` 下，`rt.BindGoroutine()` 会自动兼容浏览器 `js.FuncOf` 每事件协程模型，同时继续保留活跃调用栈与 `Resource` `loader` 违规拦截。
+- **生产默认编译（11 个 `<module>.go`，`!race && !sigdebug`）**：编译纯净零桩版源码，`Runtime` 不含任何调试字段与空方法桩，热路径 **`0 ns`、`0 B`、`0 AST 调试节点`**。
+- **开启 `-race`（如 `go test -race`）或 `-tags=sigdebug`（11 个 `<module>_debug.go`）**：自动切换编译全量契约防御版替代源码！首次调用任意响应式操作时**自动通过原子 CAS 永久锁定所属协程 ID**，同时激活对 `Computed+Untrack` 内写信号/调生命周期、`Resource` `params` 内创建嵌套 `Resource`/`Effect`/`Batch`/写信号、`EqualFn`/`String()`/`Scheduler`/`DestroyRef` 内误调 `OnCleanup`（或在 `EqualFn`/`String()` 内偷写信号）的全量强断言。在单线程 `GOOS=js GOARCH=wasm` 下，会自动兼容浏览器 `js.FuncOf` 每事件协程模型，同时继续保留 `Resource` `loader` 违规拦截。
 
-### 最佳实践：在事件循环入口处调用 `rt.BindGoroutine()`
+### 零样板代码的自动协程所有权锁定
 
-```go
-func runSessionLoop() {
-    rt := signals.NewRuntime()
-    // 将当前循环 Goroutine 绑定为该 rt 的唯一合法拥有者
-    rt.BindGoroutine()
-    defer rt.UnbindGoroutine()
+开启 `-race` 或 `-tags=sigdebug` 后，**无需调用任何手动绑定函数**：第一个在该 `rt` 上执行响应式操作（如 `rt.NewSignal`、`rt.NewComputed`、`rt.Effect`、`rt.Flush`）的 Goroutine 会被自动永久锁定为唯一合法宿主（天然兼容在父协程 `NewXxx()` 构造函数中先初始化 `rt := signals.NewRuntime()`、再启动专属子协程 `go x.Loop()` 的常见 Go 模式）。
 
-    runEventLoop(rt)
-}
-```
-
-激活后，以下两类违规操作会立即抛出结构化的 `*signals.CrossGoroutineError`（支持 `errors.As`）：
-1. **任何非所属 Goroutine 直接调用该 `rt` 的 `Get`、`Set`、`Update`、`Effect`、`Flush` 等 API**（即使所属主协程当时恰好处于空闲休眠状态，只要绑定了 `rt.BindGoroutine()` 也会 100% 拦截）：
+一旦锁定后，以下两类违规操作会 100% 立即抛出结构化的 `*signals.CrossGoroutineError`（支持 `errors.As`）：
+1. **任何非所属 Goroutine 直接调用该 `rt` 的 `Get`、`Set`、`Update`、`Effect`、`Flush` 等 API**（即使所属主协程当时恰好阻塞在 `select` 中空闲休眠，也会 100% 当场拦截）：
    `signals: illegal cross-goroutine reactive access Signal.Set ("counter") from goroutine 34 (owned by goroutine 1); use Resource or ScheduleAsync`
-2. **在 `Resource` 的后台 `loader` 函数中直接读写任何 Signal**（无需调用 `rt.BindGoroutine()` 也会在 `-race` / `sigdebug` 下自动 100% 拦截）：
+2. **在 `Resource` 的后台 `loader` 函数中直接读写任何 Signal**：
    `signals: illegal reactive access Signal.Get ("token") inside Resource background loader (goroutine 21); read reactive dependencies in Resource params and deliver updates via return value or ScheduleAsync`
 
 ---

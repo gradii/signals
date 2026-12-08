@@ -5,6 +5,7 @@ package signals
 import (
 	"context"
 	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 
@@ -35,8 +36,6 @@ func TestDebugRuntimeOwnershipGuard(t *testing.T) {
 		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.Flush() })
 		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.SetScheduler(nil) })
 		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.ScheduleAsync(func() {}) })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.BindGoroutine() })
-		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() { nilRT.UnbindGoroutine() })
 		assert.PanicsWithValue(t, "signals: Runtime cannot be nil", func() {
 			_ = nilRT.NewResource[int, int](nil, func(context.Context, int) (int, error) { return 0, nil })
 		})
@@ -110,49 +109,45 @@ func TestDebugRuntimeOwnershipGuard(t *testing.T) {
 		t.Skip("skipping multi-goroutine violation tests on single-threaded wasm")
 	}
 
-	t.Run("BindGoroutine forbids direct Get, direct Set, and direct Flush from another goroutine while allowing ScheduleAsync", func(t *testing.T) {
+	t.Run("first reactive operation automatically locks owner goroutine and rejects cross-goroutine Get/Set/Flush/AsReadonly even while owner is idle", func(t *testing.T) {
 		rt := NewRuntime()
-		rt.BindGoroutine()
-		defer rt.UnbindGoroutine()
-
 		hp := rt.NewSignal(100, SignalOptions[int]{DebugName: "playerHP"})
+		ls := rt.NewLinkedSignal(hp.Get, LinkedSignalOptions[int]{DebugName: "linkedHP"})
+		res := rt.NewResource(
+			nil,
+			func(context.Context, struct{}) (int, error) { return 1, nil },
+			ResourceOptions[int]{DebugName: "resHP"},
+		)
+		defer res.Destroy()
 
-		var readErr any
-		doneRead := make(chan struct{})
-		go func() {
-			defer close(doneRead)
-			defer func() { readErr = recover() }()
-			_ = hp.Get()
-		}()
-		<-doneRead
-		crossRead, ok := readErr.(*CrossGoroutineError)
-		require.True(t, ok, "expected *CrossGoroutineError on cross-goroutine Get(), got %T", readErr)
+		expectCrossGoroutine := func(label string, fn func()) *CrossGoroutineError {
+			var caught any
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer func() { caught = recover() }()
+				fn()
+			}()
+			<-done
+			crossErr, ok := caught.(*CrossGoroutineError)
+			require.True(t, ok, "expected *CrossGoroutineError on %s, got %T (%v)", label, caught, caught)
+			assert.False(t, crossErr.InLoader)
+			return crossErr
+		}
+
+		crossRead := expectCrossGoroutine("Signal.Get", func() { _ = hp.Get() })
 		assert.Equal(t, "playerHP", crossRead.DebugName)
 
-		var writeErr any
-		doneWrite := make(chan struct{})
-		go func() {
-			defer close(doneWrite)
-			defer func() { writeErr = recover() }()
-			hp.Set(200)
-		}()
-		<-doneWrite
-		crossWrite, ok := writeErr.(*CrossGoroutineError)
-		require.True(t, ok, "expected *CrossGoroutineError on cross-goroutine Set(), got %T", writeErr)
+		crossWrite := expectCrossGoroutine("Signal.Set", func() { hp.Set(200) })
 		assert.Equal(t, "playerHP", crossWrite.DebugName)
 		assert.Equal(t, 100, hp.Get(), "rejected cross-goroutine Set must not mutate signal")
 
-		var flushErr any
-		doneFlush := make(chan struct{})
-		go func() {
-			defer close(doneFlush)
-			defer func() { flushErr = recover() }()
-			rt.Flush()
-		}()
-		<-doneFlush
-		_, ok = flushErr.(*CrossGoroutineError)
-		require.True(t, ok, "expected *CrossGoroutineError on cross-goroutine Flush(), got %T", flushErr)
+		expectCrossGoroutine("Runtime.Flush", func() { rt.Flush() })
+		expectCrossGoroutine("Signal.AsReadonly", func() { _ = hp.AsReadonly() })
+		expectCrossGoroutine("LinkedSignal.AsReadonly", func() { _ = ls.AsReadonly() })
+		expectCrossGoroutine("Resource.AsReadonly", func() { _ = res.AsReadonly() })
 
+		// ScheduleAsync remains legal from any background goroutine.
 		doneAsync := make(chan struct{})
 		go func() {
 			defer close(doneAsync)
@@ -165,126 +160,83 @@ func TestDebugRuntimeOwnershipGuard(t *testing.T) {
 		assert.Equal(t, 250, hp.Get())
 	})
 
-	t.Run("BindGoroutine and UnbindGoroutine reject cross-goroutine hijacking or unbinding", func(t *testing.T) {
+	t.Run("parent constructor NewRuntime() + child loop goroutine handoff works seamlessly and locks child as permanent owner", func(t *testing.T) {
+		// Parent goroutine constructs Runtime (e.g., inside NewGameRoom()) without touching reactive APIs yet.
 		rt := NewRuntime()
-		rt.BindGoroutine()
-		defer rt.UnbindGoroutine()
 
-		s := rt.NewSignal(1, SignalOptions[int]{DebugName: "ownedSig"})
-
-		var bindPanic, unbindPanic any
-		done := make(chan struct{})
+		// Background ScheduleAsync before first reactive operation does NOT steal ownership.
+		preQueued := make(chan struct{})
 		go func() {
-			defer close(done)
-			func() {
-				defer func() { bindPanic = recover() }()
-				rt.BindGoroutine()
-			}()
-			func() {
-				defer func() { unbindPanic = recover() }()
-				rt.UnbindGoroutine()
-			}()
+			defer close(preQueued)
+			rt.ScheduleAsync(func() {})
 		}()
-		<-done
+		<-preQueued
 
-		_, okBind := bindPanic.(*CrossGoroutineError)
-		require.True(t, okBind, "expected *CrossGoroutineError on cross-goroutine BindGoroutine, got %T", bindPanic)
-		_, okUnbind := unbindPanic.(*CrossGoroutineError)
-		require.True(t, okUnbind, "expected *CrossGoroutineError on cross-goroutine UnbindGoroutine, got %T", unbindPanic)
+		var childSig *Signal[int]
+		childReady := make(chan struct{})
+		releaseChild := make(chan struct{})
+		childDone := make(chan struct{})
 
-		s.Set(2)
-		assert.Equal(t, 2, s.Get())
+		go func() {
+			defer close(childDone)
+			// Child loop performs the first reactive operation -> permanently locks child GID!
+			childSig = rt.NewSignal(42, SignalOptions[int]{DebugName: "roomState"})
+			rt.Flush()
+			close(childReady)
+			<-releaseChild
+			childSig.Set(99)
+			assert.Equal(t, 99, childSig.Get())
+		}()
+
+		<-childReady
+
+		// Even the parent goroutine that originally called NewRuntime() is now rejected!
+		var parentCaught any
+		func() {
+			defer func() { parentCaught = recover() }()
+			_ = childSig.Get()
+		}()
+		crossErr, ok := parentCaught.(*CrossGoroutineError)
+		require.True(t, ok, "expected *CrossGoroutineError when parent goroutine touches child-owned Runtime, got %T", parentCaught)
+		assert.Equal(t, "roomState", crossErr.DebugName)
+
+		close(releaseChild)
+		<-childDone
 	})
 
-	t.Run("enterGoroutine guards active callback execution across Untrack, Batch, SetScheduler, DestroyRef, and String() on unbound Runtime", func(t *testing.T) {
-		assertActiveGuard := func(name string, runOnG1 func(rt *Runtime, probe *Signal[int], checkG2 func())) {
+	t.Run("concurrent first-use race on a fresh Runtime atomically elects exactly one owner and rejects the contender without data race", func(t *testing.T) {
+		for range 32 {
 			rt := NewRuntime()
-			probe := rt.NewSignal(1, SignalOptions[int]{DebugName: name})
-			checkG2 := func() {
-				var g2Panic any
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					defer func() { g2Panic = recover() }()
-					_ = probe.Get()
-				}()
-				<-done
-				_, ok := g2Panic.(*CrossGoroutineError)
-				require.True(t, ok, "%s must mark activeOwnerGID via enterGoroutine (got %T)", name, g2Panic)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var wins, panics sync.Map
+
+			for id := range 2 {
+				wg.Go(func() {
+					<-start
+					defer func() {
+						if rec := recover(); rec != nil {
+							if _, ok := rec.(*CrossGoroutineError); ok {
+								panics.Store(id, true)
+								return
+							}
+							panic(rec)
+						}
+					}()
+					s := rt.NewSignal(id)
+					_ = s.Get()
+					wins.Store(id, true)
+				})
 			}
-			runOnG1(rt, probe, checkG2)
+			close(start)
+			wg.Wait()
+
+			winCount := 0
+			wins.Range(func(_, _ any) bool { winCount++; return true })
+			panicCount := 0
+			panics.Range(func(_, _ any) bool { panicCount++; return true })
+			assert.Equal(t, 1, winCount, "exactly one goroutine must claim ownership")
+			assert.Equal(t, 1, panicCount, "contending goroutine must deterministically panic *CrossGoroutineError")
 		}
-
-		assertActiveGuard("Untrack", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			_ = rt.Untrack(func() int {
-				checkG2()
-				return 1
-			})
-		})
-
-		assertActiveGuard("UntrackDo", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			rt.UntrackDo(func() {
-				checkG2()
-			})
-		})
-
-		assertActiveGuard("Batch", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			rt.Batch(func() {
-				checkG2()
-			})
-		})
-
-		assertActiveGuard("SetScheduler", func(rt *Runtime, probe *Signal[int], checkG2 func()) {
-			rt.SetScheduler(func(func()) {})
-			_ = rt.Effect(func() { _ = probe.Get() })
-			probe.Set(2)
-			rt.SetScheduler(func(func()) {
-				checkG2()
-			})
-		})
-
-		assertActiveGuard("DestroyRef.OnDestroy(already-destroyed)", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			d := rt.NewDestroyRef()
-			d.Destroy()
-			d.OnDestroy(func() {
-				checkG2()
-			})
-		})
-
-		assertActiveGuard("Signal.String", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			s := rt.NewSignal(debugStringerFunc(func() string {
-				checkG2()
-				return "ok"
-			}))
-			_ = s.String()
-		})
-
-		assertActiveGuard("ReadonlySignal.String", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			s := rt.NewSignal(debugStringerFunc(func() string {
-				checkG2()
-				return "ok"
-			}))
-			_ = s.AsReadonly().String()
-		})
-
-		assertActiveGuard("Computed.String", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			c := rt.NewComputed(func() debugStringerFunc {
-				return func() string {
-					checkG2()
-					return "ok"
-				}
-			})
-			_ = c.String()
-		})
-
-		assertActiveGuard("LinkedSignal.String", func(rt *Runtime, _ *Signal[int], checkG2 func()) {
-			ls := rt.NewLinkedSignal(func() debugStringerFunc {
-				return func() string {
-					checkG2()
-					return "ok"
-				}
-			})
-			_ = ls.String()
-		})
 	})
 }

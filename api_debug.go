@@ -19,7 +19,7 @@ type readonlySource[T any] interface {
 
 func (r ReadonlySignal[T]) Get() T {
 	if r.src == nil {
-		panic("signals: cannot use zero-value ReadonlySignal; obtain via Signal.AsReadonly or LinkedSignal.AsReadonly")
+		panicContract("signals: cannot use zero-value ReadonlySignal; obtain via Signal.AsReadonly or LinkedSignal.AsReadonly")
 	}
 	return r.src.Get()
 }
@@ -113,7 +113,7 @@ type resourceReadHandle[T any] interface {
 
 func (r ReadonlyResource[T]) mustInit() {
 	if r.h == nil {
-		panic("signals: cannot use zero-value ReadonlyResource; obtain via Resource.AsReadonly")
+		panicContract("signals: cannot use zero-value ReadonlyResource; obtain via Resource.AsReadonly")
 	}
 }
 

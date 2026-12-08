@@ -10,8 +10,6 @@ import (
 
 func ExampleNewRuntime() {
 	rt := signals.NewRuntime()
-	rt.BindGoroutine()
-	defer rt.UnbindGoroutine()
 
 	count := rt.NewSignal(1)
 	double := rt.NewComputed(func() int {

@@ -845,6 +845,61 @@ func TestResource(t *testing.T) {
 			t.Fatal("unreturned NewResource must cancel in-flight loader when Batch exit-flush panics")
 		}
 	})
+
+	t.Run("after Reload(), upstream signal updates whose params() projection stays equal preserve Resolved/Local value without duplicate load", func(t *testing.T) {
+		rt, flushUntil := withTestLoop(t)
+		rawQuery := rt.NewSignal(10)
+
+		var loads atomic.Int32
+		res := rt.NewResource(
+			func() int {
+				return rawQuery.Get() / 10
+			},
+			func(ctx context.Context, page int) (string, error) {
+				n := loads.Add(1)
+				return fmt.Sprintf("page-%d-load-%d", page, n), nil
+			},
+			ResourceOptions[string]{DefaultValue: "empty"},
+		)
+		defer res.Destroy()
+
+		flushUntil(func() bool { return !res.IsLoading() })
+		assert.Equal(t, ResourceResolved, res.Status())
+		assert.Equal(t, "page-1-load-1", res.Value())
+		assert.Equal(t, int32(1), loads.Load())
+
+		// Manual Reload() increments reloadSeq and fetches load #2 for page 1.
+		require.True(t, res.Reload())
+		flushUntil(func() bool { return !res.IsLoading() })
+		assert.Equal(t, ResourceResolved, res.Status())
+		assert.Equal(t, "page-1-load-2", res.Value())
+		assert.Equal(t, int32(2), loads.Load())
+
+		// Upstream signal changes 10 -> 12, but params() (12 / 10 == 1) is unchanged:
+		// must NOT drop "page-1-load-2" to "empty" and must NOT fire load #3!
+		rawQuery.Set(12)
+		rt.Flush()
+		assert.Equal(t, ResourceResolved, res.Status())
+		assert.Equal(t, "page-1-load-2", res.Value())
+		assert.Equal(t, int32(2), loads.Load())
+
+		// Also verify manual ResourceLocal override after Reload() is preserved when params() stays equal.
+		res.Set("local-page-1")
+		assert.Equal(t, ResourceLocal, res.Status())
+		rawQuery.Set(15) // 15 / 10 == 1 (unchanged)
+		rt.Flush()
+		assert.Equal(t, ResourceLocal, res.Status())
+		assert.Equal(t, "local-page-1", res.Value())
+		assert.Equal(t, int32(2), loads.Load())
+
+		// Once params() genuinely changes (20 / 10 == 2), Resource resets to Loading and fires load #3.
+		rawQuery.Set(20)
+		rt.Flush()
+		flushUntil(func() bool { return !res.IsLoading() })
+		assert.Equal(t, ResourceResolved, res.Status())
+		assert.Equal(t, "page-2-load-3", res.Value())
+		assert.Equal(t, int32(3), loads.Load())
+	})
 }
 
 type customBigError struct {

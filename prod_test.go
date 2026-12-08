@@ -15,7 +15,7 @@ type prodStringerFunc func() string
 
 func (f prodStringerFunc) String() string { return f() }
 
-// TestProdModulesBehavior verifies L1 production-build invariants across all 10 production modules
+// TestProdModulesBehavior verifies L1 production-build invariants across all 11 production modules
 // (compiled when neither -race nor -tags=sigdebug is enabled; see docs/design-boundaries.zh-CN.md).
 func TestProdModulesBehavior(t *testing.T) {
 	t.Run("production Runtime carries zero debug fields and stays within compact size budget", func(t *testing.T) {
@@ -24,9 +24,8 @@ func TestProdModulesBehavior(t *testing.T) {
 		}
 	})
 
-	t.Run("BindGoroutine and UnbindGoroutine are zero-overhead no-ops allowing sequential actor handoff", func(t *testing.T) {
+	t.Run("production Runtime carries zero goroutine-tracking overhead across sequential actor handoff", func(t *testing.T) {
 		rt := NewRuntime()
-		rt.BindGoroutine()
 
 		s := rt.NewSignal(10)
 		c := rt.NewComputed(func() int { return s.Get() * 2 })
@@ -40,16 +39,13 @@ func TestProdModulesBehavior(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			rt.BindGoroutine()
 			s.Set(25)
-			rt.UnbindGoroutine()
 		}()
 		<-done
 
 		assert.Equal(t, 50, s.Get()*2)
 		assert.Equal(t, 50, c.Get())
 		assert.Equal(t, 50, observed)
-		rt.UnbindGoroutine()
 	})
 
 	t.Run("Computed enforces direct write blocks while Untrack switches activeConsumer directly (1:1 with Angular prod)", func(t *testing.T) {
@@ -161,7 +157,7 @@ func TestProdModulesBehavior(t *testing.T) {
 		assert.Contains(t, res.Error().Error(), "prod loader boom")
 	})
 
-	t.Run("all 10 production modules sustain strictly 0 allocs/op across steady-state entrypoints", func(t *testing.T) {
+	t.Run("all 11 production modules sustain strictly 0 allocs/op across steady-state entrypoints", func(t *testing.T) {
 		rt := NewRuntime()
 		s := rt.NewSignal(0, SignalOptions[int]{
 			Equal: func(a, b int) bool { return a == b },
@@ -183,7 +179,6 @@ func TestProdModulesBehavior(t *testing.T) {
 		i := 0
 		allocs := testing.AllocsPerRun(500, func() {
 			i++
-			rt.BindGoroutine()
 			rt.Batch(func() {
 				s.Set(i)
 				s.Update(func(v int) int { return v + 1 })
@@ -193,7 +188,6 @@ func TestProdModulesBehavior(t *testing.T) {
 				ls.Update(func(v int) int { return v + 1 })
 			})
 			rt.Flush()
-			rt.UnbindGoroutine()
 		})
 		assert.Equal(t, 0.0, allocs, "all production entrypoints must sustain 0 allocs/op")
 		assert.Equal(t, i*10+1, observed)

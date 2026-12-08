@@ -22,11 +22,12 @@ type resourceHandle[T any] interface {
 	Update(updater func(current T) T)
 	Reload() bool
 	Destroy()
+	checkOwner(op string)
 }
 
 func (r *Resource[T]) mustInit() {
 	if r == nil || r.h == nil {
-		panic("signals: cannot use nil or zero-value Resource; construct via Runtime.NewResource")
+		panicContract("signals: cannot use nil or zero-value Resource; construct via Runtime.NewResource")
 	}
 }
 
@@ -37,7 +38,7 @@ func (rt *Runtime) NewResource[R, T any](
 ) *Resource[T] {
 	rt.mustNotBeNil()
 	if loader == nil {
-		panic("signals: NewResource loader cannot be nil")
+		panicContract("signals: NewResource loader cannot be nil")
 	}
 	var optParams func() (R, bool)
 	if params != nil {
@@ -61,7 +62,7 @@ func (rt *Runtime) NewResourceWithOpt[R, T any](
 ) *Resource[T] {
 	rt.mustNotBeNil()
 	if loader == nil {
-		panic("signals: NewResourceWithOpt loader cannot be nil")
+		panicContract("signals: NewResourceWithOpt loader cannot be nil")
 	}
 	var opts ResourceOptions[T]
 	if len(options) > 0 {
@@ -70,11 +71,10 @@ func (rt *Runtime) NewResourceWithOpt[R, T any](
 	if opts.DestroyRef != nil {
 		opts.DestroyRef.mustInit()
 		if opts.DestroyRef.rt != rt {
-			panic("signals: DestroyRef belongs to a different Runtime")
+			panicContract("signals: DestroyRef belongs to a different Runtime")
 		}
 	}
-	rt.enterGoroutine("Runtime.NewResource", opts.DebugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Runtime.NewResource", opts.DebugName)
 	rt.assertSideEffectsAllowed(
 		"NewResource",
 		"signals: cannot create Resource inside Resource params",
@@ -96,13 +96,14 @@ func (r *Resource[T]) Set(value T)            { r.mustInit(); r.h.Set(value) }
 func (r *Resource[T]) Update(updater func(current T) T) {
 	r.mustInit()
 	if updater == nil {
-		panic("signals: Resource.Update updater cannot be nil")
+		panicContract("signals: Resource.Update updater cannot be nil")
 	}
 	r.h.Update(updater)
 }
 func (r *Resource[T]) Reload() bool { r.mustInit(); return r.h.Reload() }
 func (r *Resource[T]) AsReadonly() ReadonlyResource[T] {
 	r.mustInit()
+	r.h.checkOwner("Resource.AsReadonly")
 	return ReadonlyResource[T]{h: r.h}
 }
 func (r *Resource[T]) Destroy() { r.mustInit(); r.h.Destroy() }
@@ -191,10 +192,7 @@ func newResourceImpl[R, T any](
 		loader:       loader,
 	}
 
-	reqEqual := func(a, b wrappedReq[R]) bool {
-		if a.reloadSeq != b.reloadSeq || a.resetSeq != b.resetSeq {
-			return false
-		}
+	paramsEqual := func(a, b wrappedReq[R]) bool {
 		if a.paramErr != nil || b.paramErr != nil {
 			return false
 		}
@@ -210,15 +208,25 @@ func newResourceImpl[R, T any](
 		return defaultFallbackEqual(a.params, b.params)
 	}
 
+	reqEqual := func(a, b wrappedReq[R]) bool {
+		if a.reloadSeq != b.reloadSeq || a.resetSeq != b.resetSeq {
+			return false
+		}
+		return paramsEqual(a, b)
+	}
+
 	res.extReq = newLinkedSignalNode[wrappedReq[R], wrappedReq[R]](
 		rt,
 		func() (out wrappedReq[R]) {
 			if res.destroyed || res.paramsFn == nil {
 				return wrappedReq[R]{}
 			}
+			activeFatalCatchers.Add(1)
+			paramGID := currentGID()
 			defer func() {
+				activeFatalCatchers.Add(-1)
 				if rec := recover(); rec != nil {
-					if rt.isDebugFatal(rec) {
+					if consumeDebugFatal(rec, paramGID) {
 						panic(rec)
 					}
 					res.resetCounter++
@@ -226,6 +234,8 @@ func newResourceImpl[R, T any](
 						resetSeq: res.resetCounter,
 						paramErr: wrapPanicAsError(rec),
 					}
+				} else if paramGID > 0 {
+					contractPanicsByGID.Delete(paramGID)
 				}
 			}()
 			rt.debug.inResourceParamsDepth++
@@ -241,7 +251,12 @@ func newResourceImpl[R, T any](
 				hasParams: true,
 			}
 		},
-		identityLinkedPrev[wrappedReq[R]],
+		func(src wrappedReq[R], prev *LinkedPrevious[wrappedReq[R], wrappedReq[R]]) wrappedReq[R] {
+			if prev != nil && paramsEqual(src, prev.Source) {
+				src.reloadSeq = prev.Value.reloadSeq
+			}
+			return src
+		},
 		reqEqual,
 		debugSubName(opts.DebugName, "extRequest"),
 		nil,
@@ -446,21 +461,25 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 		var fatal any
 		func() {
 			gid := currentGID()
+			activeFatalCatchers.Add(1)
 			if gid > 0 {
 				activeLoaderCount.Add(1)
 				activeLoaderGIDs.Store(gid, struct{}{})
-				defer func() {
-					activeLoaderGIDs.Delete(gid)
-					activeLoaderCount.Add(-1)
-				}()
 			}
 			defer func() {
+				if gid > 0 {
+					activeLoaderGIDs.Delete(gid)
+					activeLoaderCount.Add(-1)
+				}
+				activeFatalCatchers.Add(-1)
 				if rec := recover(); rec != nil {
-					if cross, ok := rec.(*CrossGoroutineError); ok {
-						fatal = cross
+					if consumeDebugFatal(rec, gid) {
+						fatal = rec
 						return
 					}
 					err = wrapPanicAsError(rec)
+				} else if gid > 0 {
+					contractPanicsByGID.Delete(gid)
 				}
 			}()
 			val, err = loader(ctx, reqArg)
@@ -507,6 +526,10 @@ func (r *resourceImpl[R, T]) runLoadEffect() {
 			})
 		})
 	}()
+}
+
+func (r *resourceImpl[R, T]) checkOwner(op string) {
+	r.rt.checkGoroutine(op, r.debugName)
 }
 
 func (r *resourceImpl[R, T]) Value() T {
@@ -587,8 +610,7 @@ func (r *resourceImpl[R, T]) HasValue() bool {
 
 func (r *resourceImpl[R, T]) Set(value T) {
 	rt := r.rt
-	rt.enterGoroutine("Resource.Set", r.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Resource.Set", r.debugName)
 	rt.assertWritesAllowed()
 	if r.destroyed {
 		return
@@ -614,8 +636,7 @@ func (r *resourceImpl[R, T]) Set(value T) {
 
 func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 	rt := r.rt
-	rt.enterGoroutine("Resource.Update", r.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Resource.Update", r.debugName)
 	rt.assertWritesAllowed()
 	if r.destroyed {
 		return
@@ -633,8 +654,7 @@ func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 
 func (r *resourceImpl[R, T]) Reload() bool {
 	rt := r.rt
-	rt.enterGoroutine("Resource.Reload", r.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Resource.Reload", r.debugName)
 	rt.assertWritesAllowed()
 	if r.destroyed {
 		return false
@@ -652,8 +672,7 @@ func (r *resourceImpl[R, T]) Reload() bool {
 
 func (r *resourceImpl[R, T]) Destroy() {
 	rt := r.rt
-	rt.enterGoroutine("Resource.Destroy", r.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Resource.Destroy", r.debugName)
 	rt.assertSideEffectsAllowed(
 		"Resource.Destroy",
 		"signals: cannot call Resource.Destroy inside Resource params",

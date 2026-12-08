@@ -18,14 +18,14 @@ type Computed[T any] struct {
 
 func (c *Computed[T]) mustInit() {
 	if c == nil || c.rt == nil {
-		panic("signals: cannot use nil or zero-value Computed; construct via Runtime.NewComputed")
+		panicContract("signals: cannot use nil or zero-value Computed; construct via Runtime.NewComputed")
 	}
 }
 
 func (rt *Runtime) NewComputed[T any](fn func() T, options ...SignalOptions[T]) *Computed[T] {
 	rt.mustNotBeNil()
 	if fn == nil {
-		panic("signals: NewComputed fn cannot be nil")
+		panicContract("signals: NewComputed fn cannot be nil")
 	}
 	var opts SignalOptions[T]
 	if len(options) > 0 {
@@ -47,8 +47,7 @@ func (rt *Runtime) NewComputed[T any](fn func() T, options ...SignalOptions[T]) 
 
 func (c *Computed[T]) Get() T {
 	c.mustInit()
-	c.rt.enterGoroutine("Computed.Get", c.debugName)
-	defer c.rt.leaveGoroutine()
+	c.rt.checkGoroutine("Computed.Get", c.debugName)
 
 	producerUpdateValueVersion(&c.consumerNode)
 	producerAccessed(&c.producerNode)
@@ -122,8 +121,7 @@ func (c *Computed[T]) String() string {
 		return "[Computed: <nil>]"
 	}
 	rt := c.rt
-	rt.enterGoroutine("Computed.String", c.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Computed.String", c.debugName)
 	var out string
 	rt.withHookScope("Computed.String", true, func() {
 		val := c.Get()

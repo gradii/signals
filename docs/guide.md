@@ -366,7 +366,7 @@ for {
 > [!WARNING]
 > **Why can't `Scheduler` just call `flush()` directly when `Resource` or `ScheduleAsync` is used?**
 > Pay attention to **which goroutine executes `Scheduler`**: when a `Resource` background `loader` goroutine (say Goroutine 99) finishes and posts its result, **`Scheduler` is invoked directly on Goroutine 99**!
-> - If `Scheduler` called `flush()` synchronously (`Scheduler: func(flush func()) { flush() }`), **background Goroutine 99 would execute `rt.Flush()` directly on your lock-free graph**, racing against your owning Goroutine 1 (and immediately panicking with `*CrossGoroutineError` under `-race` or `rt.BindGoroutine()`).
+> - If `Scheduler` called `flush()` synchronously (`Scheduler: func(flush func()) { flush() }`), **background Goroutine 99 would execute `rt.Flush()` directly on your lock-free graph**, racing against your owning Goroutine 1 (and immediately panicking with `*CrossGoroutineError` under `-race` or `-tags=sigdebug`).
 > - In Go, Goroutine 99 cannot hijack Goroutine 1's call stack remotely. Therefore, `Scheduler` must only **ring a thread-safe doorbell** (e.g., send to `wakeCh` or post to a UI main-thread queue), while `rt`'s owning goroutine is the sole goroutine that executes `rt.Flush()`.
 
 #### Pattern 4: Fixed-Rate Game / Render Tick (Polling `rt.Flush()` Once per Frame)
@@ -527,28 +527,19 @@ searchRes := rt.NewResourceWithOpt(
 
 ## 4. Debug Single-Goroutine Ownership & Contract Guards (`-race` / `-tags=sigdebug`)
 
-To keep production builds completely free of debug stub calls and no-op `defer`s (preserving Go's AST inliner budget) while catching API contract violations uncompromisingly during development and CI, `signals` mirrors Angular's module layout (`runtime`, `equality`, `graph`, `signal`, `computed`, `linked_signal`, `untracked`, `watch`, `effect`, `resource`) with **10 paired `<module>.go` and `<module>_debug.go` replacement source files** (with shared public types/errors in `api.go` and `errors.go`; see the [Architectural Boundaries & Anti-Bloat Charter](./design-boundaries.md)):
+To keep production builds completely free of debug stub calls and no-op `defer`s (preserving Go's AST inliner budget) while catching API contract violations uncompromisingly during development and CI, `signals` mirrors Angular's module layout (`api`, `runtime`, `equality`, `graph`, `signal`, `computed`, `linked_signal`, `untracked`, `watch`, `effect`, `resource`) with **11 paired `<module>.go` and `<module>_debug.go` replacement source files** (with shared error types in `errors.go`; see the [Architectural Boundaries & Anti-Bloat Charter](./design-boundaries.md)):
 
-- **Production Builds (10 `<module>.go` files, `!race && !sigdebug`)**: Compiles pure zero-guard modules where `Runtime` omits all debug fields and `rt.BindGoroutine()` is an empty no-op (**`0 ns`, `0 B`, `0 debug AST nodes`**).
-- **Debug / Race Builds (10 `<module>_debug.go` files, `-race` or `-tags=sigdebug`)**: Compiles full-defense replacement modules — enforcing per-`Runtime` goroutine ownership, blocking `Computed + Untrack` writes/lifecycle calls, blocking nested `Resource`/`Effect`/writes inside `Resource` `params`, blocking `OnCleanup` inside `EqualFn`/`String()`/`Scheduler`/`DestroyRef`, and blocking signal writes inside `EqualFn`/`String()`. On single-threaded `GOOS=js GOARCH=wasm`, `rt.BindGoroutine()` adapts automatically to `syscall/js` per-event goroutines while preserving active-stack and `Resource` `loader` guards.
+- **Production Builds (11 `<module>.go` files, `!race && !sigdebug`)**: Compiles pure zero-guard modules where `Runtime` omits all debug fields (**`0 ns`, `0 B`, `0 debug AST nodes`**).
+- **Debug / Race Builds (11 `<module>_debug.go` files, `-race` or `-tags=sigdebug`)**: Compiles full-defense replacement modules — automatically locking per-`Runtime` single-goroutine ownership on first reactive operation, blocking `Computed + Untrack` writes/lifecycle calls, blocking nested `Resource`/`Effect`/`Batch`/writes inside `Resource` `params`, blocking `OnCleanup` inside `EqualFn`/`String()`/`Scheduler`/`DestroyRef`, and blocking signal writes inside `EqualFn`/`String()`. On single-threaded `GOOS=js GOARCH=wasm`, ownership checks adapt automatically to `syscall/js` per-event goroutines while preserving `Resource` `loader` guards.
 
-### Best Practice: Call `rt.BindGoroutine()` at Loop Startup
+### Zero-Boilerplate Automatic Goroutine Ownership Locking
 
-```go
-func runSessionLoop() {
-    rt := signals.NewRuntime()
-    // Pin the current goroutine as the sole legal owner of rt
-    rt.BindGoroutine()
-    defer rt.UnbindGoroutine()
-
-    runEventLoop(rt)
-}
-```
+Under `-race` or `-tags=sigdebug`, you do not need to call any setup helper: the first goroutine to invoke a reactive operation on `rt` (such as `rt.NewSignal`, `rt.NewComputed`, `rt.Effect`, or `rt.Flush`) is **automatically and permanently locked in** as `rt`'s sole legal owner via atomic CAS (supporting Go's standard `NewXxx()` struct constructor + `go x.Loop()` pattern seamlessly).
 
 Any violation immediately panics with a structured `*signals.CrossGoroutineError` (inspectable via `errors.As`):
-1. **Direct reactive calls on `rt` from any non-owning goroutine** (caught 100% of the time once `rt.BindGoroutine()` is called, even when `rt`'s owning goroutine is idle):
+1. **Direct reactive calls on `rt` from any non-owning goroutine** (caught 100% of the time, even when `rt`'s owning goroutine is idle in `select`):
    `signals: illegal cross-goroutine reactive access Signal.Set ("counter") from goroutine 34 (owned by goroutine 1); use Resource or ScheduleAsync`
-2. **Direct reactive reads/writes inside a `Resource` background `loader`** (caught 100% of the time under `-race` / `-tags=sigdebug` even without `rt.BindGoroutine()`):
+2. **Direct reactive reads/writes inside a `Resource` background `loader`** (caught 100% of the time under `-race` / `-tags=sigdebug`):
    `signals: illegal reactive access Signal.Get ("token") inside Resource background loader (goroutine 21); read reactive dependencies in Resource params and deliver updates via return value or ScheduleAsync`
 
 ---
@@ -624,4 +615,4 @@ rt.SetScheduler(func(_ func()) {
 All signal mutations within the same DOM event or async callback will automatically coalesce into a single microtask DOM update.
 
 ### Q5: Why is `*signals.Runtime` mandatory instead of providing package-level global functions?
-Package-level reactive globals (`activeConsumer`, `executingWatch`, global `Flush` queue, global `BindGoroutine` owner) implicitly bind an entire Go process to a single goroutine — breaking `t.Parallel()` tests, multi-window/multi-session servers, SSR workers, and actor systems. Requiring an explicit `rt := signals.NewRuntime()` guarantees **complete isolation with zero locks** while keeping every primitive's API uniform (`rt.NewSignal`, `rt.NewComputed`, `rt.Effect`, `rt.OnCleanup`, `rt.Flush`).
+Package-level reactive globals (`activeConsumer`, `executingWatch`, global `Flush` queue, global goroutine owner) implicitly bind an entire Go process to a single goroutine — breaking `t.Parallel()` tests, multi-window/multi-session servers, SSR workers, and actor systems. Requiring an explicit `rt := signals.NewRuntime()` guarantees **complete isolation with zero locks** while keeping every primitive's API uniform (`rt.NewSignal`, `rt.NewComputed`, `rt.Effect`, `rt.OnCleanup`, `rt.Flush`).

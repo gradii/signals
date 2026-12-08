@@ -43,9 +43,6 @@ import (
 
 func main() {
 	rt := signals.NewRuntime()
-	// Optional: pin strict single-goroutine ownership checks on rt under -race or -tags=sigdebug (no-op in release builds).
-	rt.BindGoroutine()
-	defer rt.UnbindGoroutine()
 
 	count := rt.NewSignal(1)
 	double := rt.NewComputed(func() int {
@@ -109,8 +106,6 @@ rt := signals.NewRuntime(signals.RuntimeOptions{
 		}
 	},
 })
-rt.BindGoroutine()
-defer rt.UnbindGoroutine()
 
 userID := rt.NewSignal(42)
 profile := rt.NewResource(
@@ -138,7 +133,7 @@ for {
 
 `signals` compiles **two physically separate module implementations**: default production builds (`!race && !sigdebug`) compile 1:1 Angular-aligned zero-guard files (`0 ns`, `0 B`, full Go AST inlining), whereas **`-tags=sigdebug` or `-race`** swaps in 11 full-defense `*_debug.go` replacement modules catching cross-goroutine access, `Resource` `loader` signal access, zero-value structs, `Computed + Untrack` writes/side-effects, `Resource` `params` side-effects, read-only `EqualFn`/`String()` violations, and notification-phase hazards immediately.
 
-**Downstream projects and AI coding assistants should ALWAYS test and debug with `-tags=sigdebug` or `-race` and call `rt.BindGoroutine()` on the owning loop goroutine**:
+**Downstream projects and AI coding assistants should ALWAYS test and debug with `-tags=sigdebug` or `-race`** (goroutine ownership is locked automatically on first reactive operation — zero boilerplate required):
 
 ```bash
 go test -tags=sigdebug ./...                      # Full contract + goroutine ownership checks (no CGO required)

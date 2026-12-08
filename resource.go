@@ -145,10 +145,7 @@ func newResourceImpl[R, T any](
 		loader:       loader,
 	}
 
-	reqEqual := func(a, b wrappedReq[R]) bool {
-		if a.reloadSeq != b.reloadSeq || a.resetSeq != b.resetSeq {
-			return false
-		}
+	paramsEqual := func(a, b wrappedReq[R]) bool {
 		if a.paramErr != nil || b.paramErr != nil {
 			return false
 		}
@@ -162,6 +159,13 @@ func newResourceImpl[R, T any](
 			return comparableEqualWithFlag(paramFlags&flagFloat != 0, a.params, b.params)
 		}
 		return defaultFallbackEqual(a.params, b.params)
+	}
+
+	reqEqual := func(a, b wrappedReq[R]) bool {
+		if a.reloadSeq != b.reloadSeq || a.resetSeq != b.resetSeq {
+			return false
+		}
+		return paramsEqual(a, b)
 	}
 
 	res.extReq = newLinkedSignalNode[wrappedReq[R], wrappedReq[R]](
@@ -188,7 +192,12 @@ func newResourceImpl[R, T any](
 				hasParams: true,
 			}
 		},
-		identityLinkedPrev[wrappedReq[R]],
+		func(src wrappedReq[R], prev *LinkedPrevious[wrappedReq[R], wrappedReq[R]]) wrappedReq[R] {
+			if prev != nil && paramsEqual(src, prev.Source) {
+				src.reloadSeq = prev.Value.reloadSeq
+			}
+			return src
+		},
 		reqEqual,
 		opts.DebugName,
 		nil,

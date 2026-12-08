@@ -49,6 +49,88 @@ func TestDebugEffectGuards(t *testing.T) {
 		assert.True(t, inboxChecked)
 	})
 
+	t.Run("hookScope does not leak into valid Effects using OnCleanup triggered via LinkedSignalOptions.Set, ScheduleAsync, SetScheduler, DestroyRef, or OnCleanup", func(t *testing.T) {
+		rt := NewRuntime()
+
+		// 1. LinkedSignalOptions.Set synchronous rawSet flushing downstream Effect with OnCleanup
+		src := rt.NewSignal(1)
+		ls := rt.NewLinkedSignal(src.Get, LinkedSignalOptions[int]{
+			Set: func(v int, rawSet func(int)) {
+				rawSet(v * 10)
+			},
+		})
+		lsCleanups := 0
+		lsObserved := 0
+		lsEff := rt.Effect(func() {
+			lsObserved = ls.Get()
+			rt.OnCleanup(func() { lsCleanups++ })
+		})
+		defer lsEff.Destroy()
+		assert.Equal(t, 1, lsObserved)
+
+		ls.Set(5)
+		assert.Equal(t, 50, lsObserved)
+		assert.Equal(t, 1, lsCleanups)
+
+		// 2. ScheduleAsync callback creating a new Effect that registers OnCleanup
+		var asyncEff *EffectRef
+		asyncSig := rt.NewSignal("init")
+		asyncCleanups := 0
+		rt.ScheduleAsync(func() {
+			asyncEff = rt.Effect(func() {
+				_ = asyncSig.Get()
+				rt.OnCleanup(func() { asyncCleanups++ })
+			})
+		})
+		rt.Flush()
+		if asyncEff != nil {
+			defer asyncEff.Destroy()
+		}
+		asyncSig.Set("next")
+		assert.Equal(t, 1, asyncCleanups)
+
+		// 3. Synchronous owner-goroutine SetScheduler wrapper calling flush() on Effect with OnCleanup
+		schedSig := rt.NewSignal(0)
+		schedCleanups := 0
+		schedEff := rt.Effect(func() {
+			_ = schedSig.Get()
+			rt.OnCleanup(func() { schedCleanups++ })
+		})
+		defer schedEff.Destroy()
+		prev := rt.SetScheduler(func(flush func()) {
+			flush()
+		})
+		schedSig.Set(1)
+		rt.SetScheduler(prev)
+		assert.Equal(t, 1, schedCleanups)
+
+		// 4. DestroyRef.OnDestroy mutating a signal that triggers a sibling Effect with OnCleanup
+		sibSig := rt.NewSignal(0)
+		sibCleanups := 0
+		sibEff := rt.Effect(func() {
+			_ = sibSig.Get()
+			rt.OnCleanup(func() { sibCleanups++ })
+		})
+		defer sibEff.Destroy()
+		d := rt.NewDestroyRef()
+		d.OnDestroy(func() {
+			sibSig.Set(1)
+		})
+		d.Destroy()
+		assert.Equal(t, 1, sibCleanups)
+	})
+
+	t.Run("Batch is rejected inside Computed derivations", func(t *testing.T) {
+		rt := NewRuntime()
+		c := rt.NewComputed(func() int {
+			rt.Batch(func() {})
+			return 1
+		})
+		assert.PanicsWithValue(t, "signals: cannot call Batch within a computed derivation", func() {
+			_ = c.Get()
+		})
+	})
+
 	t.Run("Effect, EffectRef.Destroy, DestroyRef, Flush, SetScheduler, and Batch panic during notification phase without corrupting queued work", func(t *testing.T) {
 		rt := NewRuntime()
 		prevSched := rt.SetScheduler(func(func()) {})

@@ -43,9 +43,6 @@ import (
 
 func main() {
 	rt := signals.NewRuntime()
-	// 可选：在 -race 或 -tags=sigdebug 下绑定该 Runtime 所属协程所有权校验（生产构建为 0 开销空操作）。
-	rt.BindGoroutine()
-	defer rt.UnbindGoroutine()
 
 	count := rt.NewSignal(1)
 	double := rt.NewComputed(func() int {
@@ -109,8 +106,6 @@ rt := signals.NewRuntime(signals.RuntimeOptions{
 		}
 	},
 })
-rt.BindGoroutine()
-defer rt.UnbindGoroutine()
 
 userID := rt.NewSignal(42)
 profile := rt.NewResource(
@@ -138,7 +133,7 @@ for {
 
 `signals` 采用**物理隔离的双源码编译架构**：默认生产构建（`!race && !sigdebug`）编译 1:1 对齐 Angular `ngDevMode = false` 的零防御极速实现（`0 ns`、`0 B`、满血内联）；而 **`-tags=sigdebug` 或 `-race`** 则切换编译写满全量防御的 11 个 `*_debug.go` 替代实现，100% 当场拦截跨协程访问、`Resource` `loader` 碰信号、零值结构体调用、`Computed+Untrack` 偷写信号、`Resource params` 副作用、`EqualFn`/`String()` 只读违规与通知期重入。
 
-**第三方项目开发、联调、跑单测以及使用 AI 编程助手时，请务必开启 `-tags=sigdebug` 或 `-race`，并在主循环入口调用 `rt.BindGoroutine()`**：
+**第三方项目开发、联调、跑单测以及使用 AI 编程助手时，请务必开启 `-tags=sigdebug` 或 `-race`**（Debug 模式会在首次响应式操作时自动锁定所属协程 ID，无需任何手动绑定代码）：
 
 ```bash
 go test -tags=sigdebug ./...                      # 零 CGO 开销开启全量契约与跨协程校验

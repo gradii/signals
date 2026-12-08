@@ -10,7 +10,7 @@ import (
 )
 
 func TestRuntimeIsolation(t *testing.T) {
-	t.Run("multiple independent Runtimes execute concurrently across goroutines with BindGoroutine and zero interference", func(t *testing.T) {
+	t.Run("multiple independent Runtimes execute concurrently across goroutines with zero interference", func(t *testing.T) {
 		const numRuntimes = 16
 		const iterations = 100
 
@@ -26,8 +26,6 @@ func TestRuntimeIsolation(t *testing.T) {
 						}
 					},
 				})
-				rt.BindGoroutine()
-				defer rt.UnbindGoroutine()
 
 				destroyRef := rt.NewDestroyRef()
 				defer destroyRef.Destroy()
@@ -106,10 +104,6 @@ func TestRuntimeIsolation(t *testing.T) {
 	t.Run("multiple Runtimes on the same goroutine keep dependency graphs, OnCleanup scopes, and schedulers completely isolated", func(t *testing.T) {
 		rt1 := NewRuntime()
 		rt2 := NewRuntime()
-		rt1.BindGoroutine()
-		rt2.BindGoroutine()
-		defer rt1.UnbindGoroutine()
-		defer rt2.UnbindGoroutine()
 
 		s1 := rt1.NewSignal(10)
 		s2 := rt2.NewSignal(100)

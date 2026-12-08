@@ -25,15 +25,9 @@ GOOS=js GOARCH=wasm go test -tags=sigdebug ./...
 go run -tags=sigdebug .
 ```
 
-### Pin Owning Goroutine at Event-Loop Startup
+### Zero-Boilerplate Automatic Goroutine Ownership Locking
 
-Always add `rt.BindGoroutine()` on the goroutine that owns `rt` (it compiles to an empty `0 ns` no-op in production builds, and enforces strict single-goroutine ownership under `-tags=sigdebug` / `-race`):
-
-```go
-rt := signals.NewRuntime()
-rt.BindGoroutine()
-defer rt.UnbindGoroutine()
-```
+In `-tags=sigdebug` or `-race` builds, **no manual registration call is required**: the first goroutine that invokes any reactive operation on `rt` (e.g., `NewSignal`, `NewComputed`, `Effect`, `Flush`) is **automatically and permanently locked in** as `rt`'s sole legal owner via atomic CAS. (Constructing `rt := signals.NewRuntime()` inside a parent `NewXxx()` struct constructor and handing it to a dedicated `go x.Loop()` goroutine works seamlessly because ownership locks on first reactive use.)
 
 ---
 
@@ -86,8 +80,6 @@ import "github.com/gradii/signals"
 
 func exampleSync() {
 	rt := signals.NewRuntime()
-	rt.BindGoroutine()
-	defer rt.UnbindGoroutine()
 
 	scope := rt.NewDestroyRef()
 	defer scope.Destroy()
@@ -152,8 +144,6 @@ func exampleEventLoop(ctx context.Context, fetch func(context.Context, int) (str
 			}
 		},
 	})
-	rt.BindGoroutine()
-	defer rt.UnbindGoroutine()
 
 	scope := rt.NewDestroyRef()
 	defer scope.Destroy()
@@ -213,7 +203,7 @@ func exampleEventLoop(ctx context.Context, fetch func(context.Context, int) (str
 ```markdown
 ### Reactive State (`github.com/gradii/signals`)
 - Always run tests and debug builds with `-tags=sigdebug` or `-race` (e.g. `go test -tags=sigdebug ./...` or `go test -race ./...`); production builds strip contract/goroutine guards for zero-overhead inlining.
-- Each `*signals.Runtime` is strictly single-goroutine: call `rt.BindGoroutine()` / `defer rt.UnbindGoroutine()` on its owning loop goroutine, never touch signals directly from background goroutines or `Resource` loaders (use `rt.NewResource` or `rt.ScheduleAsync` + owner-goroutine `rt.Flush()`), and keep `Computed`, `LinkedSignal`, `Resource` `params`, and `EqualFn` strictly pure.
+- Each `*signals.Runtime` is strictly single-goroutine (ownership is locked automatically on first reactive use under `-tags=sigdebug` / `-race`): never touch signals directly from background goroutines or `Resource` loaders (use `rt.NewResource` or `rt.ScheduleAsync` + owner-goroutine `rt.Flush()`), and keep `Computed`, `LinkedSignal`, `Resource` `params`, and `EqualFn` strictly pure.
 ```
 
 ## 6. Further Documentation in This Module

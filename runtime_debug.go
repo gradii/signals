@@ -8,12 +8,18 @@ import (
 	"sync/atomic"
 )
 
-// activeLoaderGIDs tracks goroutines currently executing a Resource background loader across all
-// Runtimes so any accidental reactive access inside a background loader is caught immediately.
+// Debug/race package-level trackers:
+// - activeLoaderGIDs tracks goroutines currently executing a Resource background loader so any
+//   accidental reactive access inside a loader is caught immediately;
+// - contractPanicsByGID records contract panics thrown while a Resource params() or loader()
+//   evaluation is on stack so Resource recovery re-panics contract violations instead of wrapping
+//   them into ResourceError.
 var (
-	activeLoaderCount atomic.Int64
-	activeLoaderGIDs  sync.Map // map[uint64]struct{}
-	gidBufPool        = make(chan *[64]byte, 64)
+	activeLoaderCount   atomic.Int64
+	activeLoaderGIDs    sync.Map // map[uint64]struct{}
+	activeFatalCatchers atomic.Int64
+	contractPanicsByGID sync.Map // map[uint64]string
+	gidBufPool          = make(chan *[64]byte, 64)
 )
 
 func getGIDBuf() *[64]byte {
@@ -33,17 +39,19 @@ func putGIDBuf(b *[64]byte) {
 }
 
 type runtimeDebugState struct {
-	pinnedOwnerGID        atomic.Uint64
-	activeOwnerGID        atomic.Uint64
-	activeOwnerDepth      int
+	ownerGID              atomic.Uint64
 	computedDepth         int
 	inResourceParamsDepth int
 	hookScope             string
 	readOnlyHook          bool
-	lastContractPanic     string
 }
 
 // Runtime is the debug/race-instrumented single-goroutine reactive dependency graph and effect scheduler.
+//
+// In debug/race builds (-tags=sigdebug or -race), the first goroutine that invokes any reactive
+// operation on a Runtime is automatically and permanently locked in as its sole legal owner via
+// atomic CAS (allowing constructor patterns where NewRuntime() is allocated on a parent goroutine
+// and handed to a dedicated loop goroutine before first reactive use).
 type Runtime struct {
 	activeConsumer      *consumerNode
 	executingWatch      *Watch
@@ -90,43 +98,35 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 	return rt
 }
 
-// BindGoroutine pins the calling goroutine as the exclusive legal owner of this Runtime.
-func (rt *Runtime) BindGoroutine() {
-	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.BindGoroutine", "")
-	if runtime.GOARCH == "wasm" {
-		return
-	}
-	if gid := currentGID(); gid > 0 {
-		rt.debug.pinnedOwnerGID.Store(gid)
-	}
-}
-
-// UnbindGoroutine clears a previously pinned owner goroutine on this Runtime.
-func (rt *Runtime) UnbindGoroutine() {
-	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.UnbindGoroutine", "")
-	rt.debug.pinnedOwnerGID.Store(0)
-}
-
 func (rt *Runtime) mustNotBeNil() {
 	if rt == nil {
-		panic("signals: Runtime cannot be nil")
+		panicContract("signals: Runtime cannot be nil")
 	}
 }
 
-func (rt *Runtime) panicContract(msg string) {
-	rt.debug.lastContractPanic = msg
+func panicContract(msg string) {
+	if activeFatalCatchers.Load() > 0 {
+		if gid := currentGID(); gid > 0 {
+			contractPanicsByGID.Store(gid, msg)
+		}
+	}
 	panic(msg)
 }
 
-func (rt *Runtime) isDebugFatal(rec any) bool {
+func (rt *Runtime) panicContract(msg string) {
+	panicContract(msg)
+}
+
+func consumeDebugFatal(rec any, gid uint64) bool {
 	if _, ok := rec.(*CrossGoroutineError); ok {
 		return true
 	}
-	if s, ok := rec.(string); ok && s != "" && s == rt.debug.lastContractPanic {
-		rt.debug.lastContractPanic = ""
-		return true
+	if gid > 0 {
+		if recorded, ok := contractPanicsByGID.LoadAndDelete(gid); ok {
+			if s, isStr := rec.(string); isStr && s == recorded {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -169,49 +169,34 @@ func checkNotInLoader(op, debugName string) uint64 {
 	return gid
 }
 
-func (rt *Runtime) checkGoroutine(op, debugName string) uint64 {
+// checkGoroutine verifies the caller is not inside a Resource background loader and automatically
+// locks the first reactive caller goroutine as the permanent owner of rt via atomic CAS.
+// On single-threaded js/wasm, permanent GID pinning is skipped because syscall/js event callbacks
+// execute sequentially on distinct helper goroutines while main is parked.
+func (rt *Runtime) checkGoroutine(op, debugName string) {
 	gid := checkNotInLoader(op, debugName)
-	if gid == 0 {
-		return 0
-	}
-	if pinned := rt.debug.pinnedOwnerGID.Load(); pinned != 0 && pinned != gid {
-		panic(&CrossGoroutineError{
-			Op:         op,
-			DebugName:  debugName,
-			OwnerGID:   pinned,
-			CurrentGID: gid,
-		})
-	}
-	if active := rt.debug.activeOwnerGID.Load(); active != 0 && active != gid {
-		panic(&CrossGoroutineError{
-			Op:         op,
-			DebugName:  debugName,
-			OwnerGID:   active,
-			CurrentGID: gid,
-		})
-	}
-	return gid
-}
-
-func (rt *Runtime) enterGoroutine(op, debugName string) {
-	gid := rt.checkGoroutine(op, debugName)
-	if gid == 0 {
+	if gid == 0 || runtime.GOARCH == "wasm" {
 		return
 	}
-	if rt.debug.activeOwnerDepth == 0 {
-		rt.debug.activeOwnerGID.Store(gid)
-	}
-	rt.debug.activeOwnerDepth++
-}
-
-func (rt *Runtime) leaveGoroutine() {
-	if rt.debug.activeOwnerDepth <= 0 {
+	owner := rt.debug.ownerGID.Load()
+	if owner == gid {
 		return
 	}
-	rt.debug.activeOwnerDepth--
-	if rt.debug.activeOwnerDepth == 0 {
-		rt.debug.activeOwnerGID.Store(0)
+	if owner == 0 {
+		if rt.debug.ownerGID.CompareAndSwap(0, gid) {
+			return
+		}
+		owner = rt.debug.ownerGID.Load()
+		if owner == gid {
+			return
+		}
 	}
+	panic(&CrossGoroutineError{
+		Op:         op,
+		DebugName:  debugName,
+		OwnerGID:   owner,
+		CurrentGID: gid,
+	})
 }
 
 func (rt *Runtime) withHookScope(scope string, readOnly bool, fn func()) {

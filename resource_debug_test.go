@@ -125,7 +125,52 @@ func TestDebugResourceGuards(t *testing.T) {
 			)
 		})
 
-		// 6. Normal user domain panic inside params STILL transitions cleanly to ResourceError (not re-panicked)!
+		// 6. Batch inside params + Untrack
+		assert.PanicsWithValue(t, "signals: cannot call Batch inside Resource params", func() {
+			_ = rt.NewResource(
+				func() int {
+					rt.UntrackDo(func() { rt.Batch(func() {}) })
+					return 1
+				},
+				func(_ context.Context, v int) (int, error) { return v, nil },
+			)
+		})
+
+		// 7. Zero-value Signal, nil callback, and cross-Runtime contract violations inside params re-panic fatally
+		assert.PanicsWithValue(t, "signals: cannot use nil or zero-value Signal; construct via Runtime.NewSignal", func() {
+			_ = rt.NewResource(
+				func() int {
+					var zeroSig Signal[int]
+					return zeroSig.Get()
+				},
+				func(_ context.Context, v int) (int, error) { return v, nil },
+			)
+		})
+		assert.PanicsWithValue(t, "signals: Signal.Update updater cannot be nil", func() {
+			_ = rt.NewResource(
+				func() int {
+					victim.Update(nil)
+					return 1
+				},
+				func(_ context.Context, v int) (int, error) { return v, nil },
+			)
+		})
+		rtOther := NewRuntime()
+		otherSig := rtOther.NewSignal(1)
+		assert.PanicsWithValue(t, "signals: cannot write to signals within a computed derivation", func() {
+			_ = rt.NewResource(
+				func() int {
+					badComp := rtOther.NewComputed(func() int {
+						otherSig.Set(2)
+						return 1
+					})
+					return badComp.Get()
+				},
+				func(_ context.Context, v int) (int, error) { return v, nil },
+			)
+		})
+
+		// 8. Normal user domain panic inside params STILL transitions cleanly to ResourceError (not re-panicked)!
 		domainRes := rt.NewResource(
 			func() int { panic("domain param error") },
 			func(_ context.Context, v int) (int, error) { return v, nil },
@@ -209,5 +254,25 @@ func TestDebugResourceGuards(t *testing.T) {
 		assert.True(t, crossErr.InLoader)
 		assert.Equal(t, "globalScore", crossErr.DebugName)
 		assert.Contains(t, crossErr.Error(), "Resource background loader")
+
+		// Also verify zero-value Signal contract violation inside background loader re-panics fatally on Flush()
+		resZero := rt.NewResource(
+			param.Get,
+			func(ctx context.Context, p int) (int, error) {
+				var zeroSig Signal[int]
+				return zeroSig.Get(), nil
+			},
+		)
+		defer resZero.Destroy()
+
+		select {
+		case <-wakeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for background loader zero-value contract panic")
+		}
+
+		assert.PanicsWithValue(t, "signals: cannot use nil or zero-value Signal; construct via Runtime.NewSignal", func() {
+			rt.Flush()
+		})
 	})
 }

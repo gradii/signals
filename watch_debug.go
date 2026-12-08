@@ -22,7 +22,7 @@ type Watch struct {
 
 func (w *Watch) mustInit() {
 	if w == nil || w.rt == nil {
-		panic("signals: cannot use nil or zero-value Watch; construct via Runtime.CreateWatch")
+		panicContract("signals: cannot use nil or zero-value Watch; construct via Runtime.CreateWatch")
 	}
 }
 
@@ -60,7 +60,7 @@ func (rt *Runtime) CreateWatch(
 ) *Watch {
 	rt.mustNotBeNil()
 	if fn == nil {
-		panic("signals: CreateWatch fn cannot be nil")
+		panicContract("signals: CreateWatch fn cannot be nil")
 	}
 	rt.checkGoroutine("Runtime.CreateWatch", "")
 	rt.assertSideEffectsAllowed(
@@ -113,8 +113,7 @@ func (rt *Runtime) OnCleanup(cleanupFn func()) {
 func (w *Watch) Notify() {
 	w.mustInit()
 	rt := w.rt
-	rt.enterGoroutine("Watch.Notify", w.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Watch.Notify", w.debugName)
 	rt.assertSideEffectsAllowed(
 		"Watch.Notify",
 		"signals: cannot call Watch.Notify inside Resource params",
@@ -130,8 +129,7 @@ func (w *Watch) Notify() {
 func (w *Watch) Run() {
 	w.mustInit()
 	rt := w.rt
-	rt.enterGoroutine("Watch.Run", w.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Watch.Run", w.debugName)
 	if rt.inNotificationPhase {
 		rt.panicContract("signals: schedulers cannot synchronously execute watches while scheduling")
 	}
@@ -167,9 +165,12 @@ func (w *Watch) Run() {
 	w.removeWFlag(wflagManualNotify)
 	prevConsumer, prevTrackID := rt.consumerBeforeComputation(&w.consumerNode)
 	prevWatch := rt.executingWatch
+	prevScope := rt.debug.hookScope
 	rt.executingWatch = w
+	rt.debug.hookScope = ""
 
 	defer func() {
+		rt.debug.hookScope = prevScope
 		rt.executingWatch = prevWatch
 		rt.consumerAfterComputation(&w.consumerNode, prevConsumer, prevTrackID)
 	}()
@@ -180,8 +181,7 @@ func (w *Watch) Run() {
 func (w *Watch) Cleanup() {
 	w.mustInit()
 	rt := w.rt
-	rt.enterGoroutine("Watch.Cleanup", w.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Watch.Cleanup", w.debugName)
 	rt.assertSideEffectsAllowed(
 		"Watch.Cleanup",
 		"signals: cannot call Watch.Cleanup inside Resource params",
@@ -212,8 +212,7 @@ func (w *Watch) execCleanupFn(fn func()) {
 func (w *Watch) Destroy() {
 	w.mustInit()
 	rt := w.rt
-	rt.enterGoroutine("Watch.Destroy", w.debugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Watch.Destroy", w.debugName)
 	rt.assertSideEffectsAllowed(
 		"Watch.Destroy",
 		"signals: cannot call Watch.Destroy inside Resource params",

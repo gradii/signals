@@ -17,7 +17,7 @@ type DestroyRef struct {
 
 func (d *DestroyRef) mustInit() {
 	if d == nil || d.rt == nil {
-		panic("signals: cannot use nil or zero-value DestroyRef; construct via Runtime.NewDestroyRef")
+		panicContract("signals: cannot use nil or zero-value DestroyRef; construct via Runtime.NewDestroyRef")
 	}
 }
 
@@ -33,8 +33,7 @@ func (rt *Runtime) NewDestroyRef() *DestroyRef {
 func (d *DestroyRef) OnDestroy(fn func()) {
 	d.mustInit()
 	rt := d.rt
-	rt.enterGoroutine("DestroyRef.OnDestroy", "")
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("DestroyRef.OnDestroy", "")
 	rt.assertSideEffectsAllowed(
 		"DestroyRef.OnDestroy",
 		"signals: cannot call DestroyRef.OnDestroy inside Resource params",
@@ -53,8 +52,7 @@ func (d *DestroyRef) OnDestroy(fn func()) {
 func (d *DestroyRef) Destroy() {
 	d.mustInit()
 	rt := d.rt
-	rt.enterGoroutine("DestroyRef.Destroy", "")
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("DestroyRef.Destroy", "")
 	rt.assertSideEffectsAllowed(
 		"DestroyRef.Destroy",
 		"signals: cannot call DestroyRef.Destroy inside Resource params",
@@ -101,7 +99,7 @@ type EffectRef struct {
 
 func (e *EffectRef) Destroy() {
 	if e == nil || e.w.rt == nil {
-		panic("signals: cannot use nil or zero-value EffectRef; construct via Runtime.Effect")
+		panicContract("signals: cannot use nil or zero-value EffectRef; construct via Runtime.Effect")
 	}
 	e.w.Destroy()
 }
@@ -109,7 +107,7 @@ func (e *EffectRef) Destroy() {
 func (rt *Runtime) Effect(fn func(), options ...EffectOptions) *EffectRef {
 	rt.mustNotBeNil()
 	if fn == nil {
-		panic("signals: Effect fn cannot be nil")
+		panicContract("signals: Effect fn cannot be nil")
 	}
 	var opts EffectOptions
 	if len(options) > 0 {
@@ -118,11 +116,10 @@ func (rt *Runtime) Effect(fn func(), options ...EffectOptions) *EffectRef {
 	if opts.DestroyRef != nil {
 		opts.DestroyRef.mustInit()
 		if opts.DestroyRef.rt != rt {
-			panic("signals: DestroyRef belongs to a different Runtime")
+			panicContract("signals: DestroyRef belongs to a different Runtime")
 		}
 	}
-	rt.enterGoroutine("Runtime.Effect", opts.DebugName)
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Runtime.Effect", opts.DebugName)
 	rt.assertSideEffectsAllowed(
 		"Effect",
 		"signals: cannot create Effect inside Resource params",
@@ -234,8 +231,7 @@ func (rt *Runtime) flushIfUnscheduled() {
 
 func (rt *Runtime) SetScheduler(onSchedule func(flush func())) (prev func(flush func())) {
 	rt.mustNotBeNil()
-	rt.enterGoroutine("Runtime.SetScheduler", "")
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Runtime.SetScheduler", "")
 	rt.assertSideEffectsAllowed(
 		"SetScheduler",
 		"signals: cannot call SetScheduler inside Resource params",
@@ -258,16 +254,14 @@ func (rt *Runtime) SetScheduler(onSchedule func(flush func())) (prev func(flush 
 func (rt *Runtime) Batch(fn func()) {
 	rt.mustNotBeNil()
 	if fn == nil {
-		panic("signals: Batch fn cannot be nil")
+		panicContract("signals: Batch fn cannot be nil")
 	}
-	rt.enterGoroutine("Runtime.Batch", "")
-	defer rt.leaveGoroutine()
-	if rt.inNotificationPhase {
-		rt.panicContract("signals: cannot call Batch during notification phase")
-	}
-	if rt.debug.readOnlyHook {
-		rt.panicContract("signals: illegal Batch call inside " + rt.debug.hookScope)
-	}
+	rt.checkGoroutine("Runtime.Batch", "")
+	rt.assertSideEffectsAllowed(
+		"Batch",
+		"signals: cannot call Batch inside Resource params",
+		"signals: cannot call Batch within a computed derivation",
+	)
 
 	rt.batchDepth++
 	defer func() {
@@ -356,8 +350,7 @@ func (rt *Runtime) drainInbox() bool {
 
 func (rt *Runtime) Flush() {
 	rt.mustNotBeNil()
-	rt.enterGoroutine("Runtime.Flush", "")
-	defer rt.leaveGoroutine()
+	rt.checkGoroutine("Runtime.Flush", "")
 	rt.assertSideEffectsAllowed(
 		"Flush",
 		"signals: cannot call Flush inside Resource params",

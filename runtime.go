@@ -53,11 +53,3 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 	rt.flushFn = rt.Flush
 	return rt
 }
-
-// BindGoroutine pins the calling goroutine as the owner of this Runtime in debug/race builds.
-// In production builds it is a zero-cost no-op.
-func (rt *Runtime) BindGoroutine() {}
-
-// UnbindGoroutine clears a previously pinned owner goroutine on this Runtime in debug/race builds.
-// In production builds it is a zero-cost no-op.
-func (rt *Runtime) UnbindGoroutine() {}
