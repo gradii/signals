@@ -74,7 +74,7 @@ func main() {
 
 | Method / Function | Description |
 | --- | --- |
-| `signals.NewRuntime(opts...)` | Creates an isolated single-goroutine reactive `*Runtime` (optional initial `Scheduler`). |
+| `signals.NewRuntime(opts...)` | Creates an isolated single-goroutine reactive `*Runtime` (optional `Scheduler` and debug `OwnerCheck` / `signals.SerialGoroutines`). |
 | `rt.NewSignal(initial, opts...)` | Writable reactive value (`Get()`, `Set(v)`, `Update(fn)`, `AsReadonly()`). |
 | `rt.NewComputed(fn, opts...)` | Strictly read-only, lazily memoized derivation (`Get()`). Panics on internal signal writes. |
 | `rt.NewLinkedSignal(fn, opts...)` | Writable derived signal that resets automatically when upstream dependencies change. |
@@ -133,7 +133,7 @@ for {
 
 `signals` compiles **two physically separate module implementations**: default production builds (`!race && !sigdebug`) compile 1:1 Angular-aligned zero-guard files (`0 ns`, `0 B`, full Go AST inlining), whereas **`-tags=sigdebug` or `-race`** swaps in 11 full-defense `*_debug.go` replacement modules catching cross-goroutine access, `Resource` `loader` signal access, zero-value structs, `Computed + Untrack` writes/side-effects, `Resource` `params` side-effects, read-only `EqualFn`/`String()` violations, and notification-phase hazards immediately.
 
-**Downstream projects and AI coding assistants should ALWAYS test and debug with `-tags=sigdebug` or `-race`** (goroutine ownership is locked automatically on first reactive operation — zero boilerplate required):
+**Downstream projects and AI coding assistants should ALWAYS test and debug with `-tags=sigdebug` or `-race`** (goroutine ownership locks automatically on first reactive operation by default; for CGo main-thread callback engines such as Godot/`graphics.gd`, `iter.Pull`, or serial actors where `goid` rotates serially, pass `RuntimeOptions{OwnerCheck: signals.SerialGoroutines}` or a custom main-thread predicate):
 
 ```bash
 go test -tags=sigdebug ./...                      # Full contract + goroutine ownership checks (no CGO required)

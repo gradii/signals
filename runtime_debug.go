@@ -22,6 +22,11 @@ var (
 	gidBufPool          = make(chan *[64]byte, 64)
 )
 
+const (
+	ownerGIDBits = 44
+	ownerGIDMask = (uint64(1) << ownerGIDBits) - 1
+)
+
 func getGIDBuf() *[64]byte {
 	select {
 	case b := <-gidBufPool:
@@ -40,6 +45,9 @@ func putGIDBuf(b *[64]byte) {
 
 type runtimeDebugState struct {
 	ownerGID              atomic.Uint64
+	activeOwner           atomic.Uint64
+	ownerCheck            func() bool
+	allowRotation         bool
 	computedDepth         int
 	inResourceParamsDepth int
 	hookScope             string
@@ -48,10 +56,11 @@ type runtimeDebugState struct {
 
 // Runtime is the debug/race-instrumented single-goroutine reactive dependency graph and effect scheduler.
 //
-// In debug/race builds (-tags=sigdebug or -race), the first goroutine that invokes any reactive
-// operation on a Runtime is automatically and permanently locked in as its sole legal owner via
-// atomic CAS (allowing constructor patterns where NewRuntime() is allocated on a parent goroutine
-// and handed to a dedicated loop goroutine before first reactive use).
+// By default (RuntimeOptions.OwnerCheck == nil), the first goroutine that invokes any reactive
+// operation on a Runtime is automatically and permanently locked in as its sole legal owner.
+// When RuntimeOptions.OwnerCheck is configured (e.g., signals.SerialGoroutines or a custom OS
+// main-thread predicate, as well as automatically on single-threaded js/wasm), different goroutines
+// may execute serially while concurrent overlapping access and Resource loader access remain forbidden.
 type Runtime struct {
 	activeConsumer      *consumerNode
 	executingWatch      *Watch
@@ -92,6 +101,10 @@ func NewRuntime(options ...RuntimeOptions) *Runtime {
 		graphEpoch:      1,
 		customScheduler: opts.Scheduler,
 		asyncScheduler:  opts.Scheduler,
+	}
+	if opts.OwnerCheck != nil || runtime.GOARCH == "wasm" {
+		rt.debug.allowRotation = true
+		rt.debug.ownerCheck = opts.OwnerCheck
 	}
 	rt.schedGen.Store(1)
 	rt.flushFn = rt.Flush
@@ -169,34 +182,101 @@ func checkNotInLoader(op, debugName string) uint64 {
 	return gid
 }
 
-// checkGoroutine verifies the caller is not inside a Resource background loader and automatically
-// locks the first reactive caller goroutine as the permanent owner of rt via atomic CAS.
-// On single-threaded js/wasm, permanent GID pinning is skipped because syscall/js event callbacks
-// execute sequentially on distinct helper goroutines while main is parked.
-func (rt *Runtime) checkGoroutine(op, debugName string) {
+func (rt *Runtime) verifyOwnerPolicy(op, debugName string) uint64 {
 	gid := checkNotInLoader(op, debugName)
-	if gid == 0 || runtime.GOARCH == "wasm" {
-		return
+	if rt.debug.ownerCheck != nil && !rt.debug.ownerCheck() {
+		panic(&CrossGoroutineError{
+			Op:               op,
+			DebugName:        debugName,
+			CurrentGID:       gid,
+			OwnerCheckFailed: true,
+		})
 	}
-	owner := rt.debug.ownerGID.Load()
-	if owner == gid {
-		return
+	if gid == 0 {
+		return 0
 	}
-	if owner == 0 {
-		if rt.debug.ownerGID.CompareAndSwap(0, gid) {
-			return
-		}
-		owner = rt.debug.ownerGID.Load()
+	if !rt.debug.allowRotation {
+		owner := rt.debug.ownerGID.Load()
 		if owner == gid {
+			return gid
+		}
+		if owner == 0 {
+			if rt.debug.ownerGID.CompareAndSwap(0, gid) {
+				return gid
+			}
+			owner = rt.debug.ownerGID.Load()
+			if owner == gid {
+				return gid
+			}
+		}
+		panic(&CrossGoroutineError{
+			Op:         op,
+			DebugName:  debugName,
+			OwnerGID:   owner,
+			CurrentGID: gid,
+		})
+	}
+	return gid
+}
+
+func (rt *Runtime) checkGoroutine(op, debugName string) {
+	gid := rt.verifyOwnerPolicy(op, debugName)
+	if gid == 0 || !rt.debug.allowRotation {
+		return
+	}
+	if cur := rt.debug.activeOwner.Load(); cur != 0 {
+		if owner := cur & ownerGIDMask; owner != 0 && owner != gid {
+			panic(&CrossGoroutineError{
+				Op:         op,
+				DebugName:  debugName,
+				OwnerGID:   owner,
+				CurrentGID: gid,
+			})
+		}
+	}
+}
+
+func (rt *Runtime) enterGoroutine(op, debugName string) {
+	gid := rt.verifyOwnerPolicy(op, debugName)
+	if gid == 0 || !rt.debug.allowRotation {
+		return
+	}
+	for {
+		cur := rt.debug.activeOwner.Load()
+		owner := cur & ownerGIDMask
+		if owner != 0 && owner != gid {
+			panic(&CrossGoroutineError{
+				Op:         op,
+				DebugName:  debugName,
+				OwnerGID:   owner,
+				CurrentGID: gid,
+			})
+		}
+		next := (((cur >> ownerGIDBits) + 1) << ownerGIDBits) | gid
+		if rt.debug.activeOwner.CompareAndSwap(cur, next) {
 			return
 		}
 	}
-	panic(&CrossGoroutineError{
-		Op:         op,
-		DebugName:  debugName,
-		OwnerGID:   owner,
-		CurrentGID: gid,
-	})
+}
+
+func (rt *Runtime) leaveGoroutine() {
+	if !rt.debug.allowRotation {
+		return
+	}
+	for {
+		cur := rt.debug.activeOwner.Load()
+		depth := cur >> ownerGIDBits
+		if depth == 0 {
+			return
+		}
+		var next uint64
+		if depth > 1 {
+			next = ((depth - 1) << ownerGIDBits) | (cur & ownerGIDMask)
+		}
+		if rt.debug.activeOwner.CompareAndSwap(cur, next) {
+			return
+		}
+	}
 }
 
 func (rt *Runtime) withHookScope(scope string, readOnly bool, fn func()) {

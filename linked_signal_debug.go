@@ -43,7 +43,8 @@ func (rt *Runtime) NewLinkedSignal[D any](
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	rt.checkGoroutine("Runtime.NewLinkedSignal", opts.DebugName)
+	rt.enterGoroutine("Runtime.NewLinkedSignal", opts.DebugName)
+	defer rt.leaveGoroutine()
 	node := newLinkedSignalNode[D, D](rt, fn, identityLinkedPrev[D], opts.Equal, opts.DebugName, opts.Set)
 	return &LinkedSignal[D]{h: node}
 }
@@ -64,7 +65,8 @@ func (rt *Runtime) NewLinkedSignalWithPrev[S, D any](
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	rt.checkGoroutine("Runtime.NewLinkedSignalWithPrev", opts.DebugName)
+	rt.enterGoroutine("Runtime.NewLinkedSignalWithPrev", opts.DebugName)
+	defer rt.leaveGoroutine()
 	node := newLinkedSignalNode[S, D](rt, source, computation, opts.Equal, opts.DebugName, opts.Set)
 	return &LinkedSignal[D]{h: node}
 }
@@ -166,7 +168,8 @@ func (l *linkedSignalNode[S, D]) checkOwner(op string) {
 }
 
 func (l *linkedSignalNode[S, D]) Get() D {
-	l.rt.checkGoroutine("LinkedSignal.Get", l.debugName)
+	l.rt.enterGoroutine("LinkedSignal.Get", l.debugName)
+	defer l.rt.leaveGoroutine()
 
 	producerUpdateValueVersion(&l.consumerNode)
 	producerAccessed(&l.producerNode)
@@ -179,7 +182,8 @@ func (l *linkedSignalNode[S, D]) Get() D {
 
 func (l *linkedSignalNode[S, D]) Set(newValue D) {
 	rt := l.rt
-	rt.checkGoroutine("LinkedSignal.Set", l.debugName)
+	rt.enterGoroutine("LinkedSignal.Set", l.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 
 	if l.customSet != nil {
@@ -191,7 +195,8 @@ func (l *linkedSignalNode[S, D]) Set(newValue D) {
 
 func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
 	rt := l.rt
-	rt.checkGoroutine("LinkedSignal.Set", l.debugName)
+	rt.enterGoroutine("LinkedSignal.Set", l.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 
 	func() {
@@ -217,7 +222,8 @@ func (l *linkedSignalNode[S, D]) rawSet(newValue D) {
 
 func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
 	rt := l.rt
-	rt.checkGoroutine("LinkedSignal.Update", l.debugName)
+	rt.enterGoroutine("LinkedSignal.Update", l.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 
 	func() {
@@ -240,7 +246,8 @@ func (l *linkedSignalNode[S, D]) Update(updater func(D) D) {
 
 func (l *linkedSignalNode[S, D]) String() string {
 	rt := l.rt
-	rt.checkGoroutine("LinkedSignal.String", l.debugName)
+	rt.enterGoroutine("LinkedSignal.String", l.debugName)
+	defer rt.leaveGoroutine()
 	var out string
 	rt.withHookScope("LinkedSignal.String", true, func() {
 		val := l.Get()

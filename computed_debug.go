@@ -31,7 +31,8 @@ func (rt *Runtime) NewComputed[T any](fn func() T, options ...SignalOptions[T]) 
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	rt.checkGoroutine("Runtime.NewComputed", opts.DebugName)
+	rt.enterGoroutine("Runtime.NewComputed", opts.DebugName)
+	defer rt.leaveGoroutine()
 	flags := flagDirty
 	if opts.Equal == nil {
 		flags |= typeComparabilityFlags[T]()
@@ -47,7 +48,8 @@ func (rt *Runtime) NewComputed[T any](fn func() T, options ...SignalOptions[T]) 
 
 func (c *Computed[T]) Get() T {
 	c.mustInit()
-	c.rt.checkGoroutine("Computed.Get", c.debugName)
+	c.rt.enterGoroutine("Computed.Get", c.debugName)
+	defer c.rt.leaveGoroutine()
 
 	producerUpdateValueVersion(&c.consumerNode)
 	producerAccessed(&c.producerNode)
@@ -121,7 +123,8 @@ func (c *Computed[T]) String() string {
 		return "[Computed: <nil>]"
 	}
 	rt := c.rt
-	rt.checkGoroutine("Computed.String", c.debugName)
+	rt.enterGoroutine("Computed.String", c.debugName)
+	defer rt.leaveGoroutine()
 	var out string
 	rt.withHookScope("Computed.String", true, func() {
 		val := c.Get()

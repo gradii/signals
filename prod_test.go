@@ -24,8 +24,14 @@ func TestProdModulesBehavior(t *testing.T) {
 		}
 	})
 
-	t.Run("production Runtime carries zero goroutine-tracking overhead across sequential actor handoff", func(t *testing.T) {
-		rt := NewRuntime()
+	t.Run("production Runtime carries zero goroutine-tracking overhead and ignores RuntimeOptions.OwnerCheck", func(t *testing.T) {
+		ownerCheckCalled := false
+		rt := NewRuntime(RuntimeOptions{
+			OwnerCheck: func() bool {
+				ownerCheckCalled = true
+				return false
+			},
+		})
 
 		s := rt.NewSignal(10)
 		c := rt.NewComputed(func() int { return s.Get() * 2 })
@@ -46,6 +52,7 @@ func TestProdModulesBehavior(t *testing.T) {
 		assert.Equal(t, 50, s.Get()*2)
 		assert.Equal(t, 50, c.Get())
 		assert.Equal(t, 50, observed)
+		assert.False(t, ownerCheckCalled, "production Runtime must completely ignore RuntimeOptions.OwnerCheck")
 	})
 
 	t.Run("Computed enforces direct write blocks while Untrack switches activeConsumer directly (1:1 with Angular prod)", func(t *testing.T) {

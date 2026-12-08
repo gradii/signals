@@ -74,7 +74,7 @@ func main() {
 
 | 方法 / 函数 | 说明 |
 | --- | --- |
-| `signals.NewRuntime(opts...)` | 创建独立隔离的单协程响应式 `*Runtime` 实例（可配置初始 `Scheduler`）。 |
+| `signals.NewRuntime(opts...)` | 创建独立隔离的单协程响应式 `*Runtime` 实例（可配置 `Scheduler` 与调试期 `OwnerCheck` / `signals.SerialGoroutines`）。 |
 | `rt.NewSignal(initial, opts...)` | 可写响应式基础状态（`Get()`、`Set(v)`、`Update(fn)`、`AsReadonly()`）。 |
 | `rt.NewComputed(fn, opts...)` | 严格只读、惰性记忆化派生状态（`Get()`）。内部任何信号写入均会直接 panic。 |
 | `rt.NewLinkedSignal(fn, opts...)` | 随上游依赖变化自动重置、期间允许手动 `Set`/`Update` 覆盖的可写派生信号。 |
@@ -133,7 +133,7 @@ for {
 
 `signals` 采用**物理隔离的双源码编译架构**：默认生产构建（`!race && !sigdebug`）编译 1:1 对齐 Angular `ngDevMode = false` 的零防御极速实现（`0 ns`、`0 B`、满血内联）；而 **`-tags=sigdebug` 或 `-race`** 则切换编译写满全量防御的 11 个 `*_debug.go` 替代实现，100% 当场拦截跨协程访问、`Resource` `loader` 碰信号、零值结构体调用、`Computed+Untrack` 偷写信号、`Resource params` 副作用、`EqualFn`/`String()` 只读违规与通知期重入。
 
-**第三方项目开发、联调、跑单测以及使用 AI 编程助手时，请务必开启 `-tags=sigdebug` 或 `-race`**（Debug 模式会在首次响应式操作时自动锁定所属协程 ID，无需任何手动绑定代码）：
+**第三方项目开发、联调、跑单测以及使用 AI 编程助手时，请务必开启 `-tags=sigdebug` 或 `-race`**（默认在首次响应式操作时自动锁定所属协程 ID；若在 Godot/`graphics.gd` 等 CGo 主线程回调、`iter.Pull` 或串行 Actor 池等 `goid` 串行轮转环境中运行，可配置 `RuntimeOptions{OwnerCheck: signals.SerialGoroutines}` 或自定义主线程检查函数）：
 
 ```bash
 go test -tags=sigdebug ./...                      # 零 CGO 开销开启全量契约与跨协程校验

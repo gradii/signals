@@ -62,7 +62,8 @@ func (rt *Runtime) CreateWatch(
 	if fn == nil {
 		panicContract("signals: CreateWatch fn cannot be nil")
 	}
-	rt.checkGoroutine("Runtime.CreateWatch", "")
+	rt.enterGoroutine("Runtime.CreateWatch", "")
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"CreateWatch",
 		"signals: cannot call CreateWatch inside Resource params",
@@ -75,7 +76,8 @@ func (rt *Runtime) CreateWatch(
 
 func (rt *Runtime) OnCleanup(cleanupFn func()) {
 	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.OnCleanup", "")
+	rt.enterGoroutine("Runtime.OnCleanup", "")
+	defer rt.leaveGoroutine()
 	if cleanupFn == nil {
 		return
 	}
@@ -113,7 +115,8 @@ func (rt *Runtime) OnCleanup(cleanupFn func()) {
 func (w *Watch) Notify() {
 	w.mustInit()
 	rt := w.rt
-	rt.checkGoroutine("Watch.Notify", w.debugName)
+	rt.enterGoroutine("Watch.Notify", w.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Watch.Notify",
 		"signals: cannot call Watch.Notify inside Resource params",
@@ -129,7 +132,8 @@ func (w *Watch) Notify() {
 func (w *Watch) Run() {
 	w.mustInit()
 	rt := w.rt
-	rt.checkGoroutine("Watch.Run", w.debugName)
+	rt.enterGoroutine("Watch.Run", w.debugName)
+	defer rt.leaveGoroutine()
 	if rt.inNotificationPhase {
 		rt.panicContract("signals: schedulers cannot synchronously execute watches while scheduling")
 	}
@@ -181,7 +185,8 @@ func (w *Watch) Run() {
 func (w *Watch) Cleanup() {
 	w.mustInit()
 	rt := w.rt
-	rt.checkGoroutine("Watch.Cleanup", w.debugName)
+	rt.enterGoroutine("Watch.Cleanup", w.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Watch.Cleanup",
 		"signals: cannot call Watch.Cleanup inside Resource params",
@@ -212,7 +217,8 @@ func (w *Watch) execCleanupFn(fn func()) {
 func (w *Watch) Destroy() {
 	w.mustInit()
 	rt := w.rt
-	rt.checkGoroutine("Watch.Destroy", w.debugName)
+	rt.enterGoroutine("Watch.Destroy", w.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Watch.Destroy",
 		"signals: cannot call Watch.Destroy inside Resource params",

@@ -32,8 +32,11 @@ func (r ReadonlySignal[T]) String() string {
 }
 
 type RuntimeOptions struct {
-	Scheduler func(flush func())
+	Scheduler  func(flush func())
+	OwnerCheck func() bool
 }
+
+func SerialGoroutines() bool { return true }
 
 type SignalOptions[T any] struct {
 	Equal     EqualFn[T]

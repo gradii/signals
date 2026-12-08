@@ -100,6 +100,10 @@
 // In -tags=sigdebug or -race builds, the first goroutine to invoke any reactive
 // operation on a [Runtime] is automatically and permanently locked in as its
 // sole legal owner via atomic CAS (panicking with [*CrossGoroutineError] on any
-// cross-goroutine violation, with zero boilerplate calls required). See
-// llms.txt in the module root for a compact AI coding assistant reference.
+// cross-goroutine violation, with zero boilerplate calls required). For CGo
+// callback engines (such as Godot/graphics.gd or native GUI toolkits), Go
+// iter.Pull coroutines, or serial actor pools where execution rotates serially
+// across distinct goroutine IDs, set [RuntimeOptions.OwnerCheck] to
+// [SerialGoroutines] or a custom OS main-thread predicate. See llms.txt in the
+// module root for a compact AI coding assistant reference.
 package signals

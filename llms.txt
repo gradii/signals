@@ -25,9 +25,22 @@ GOOS=js GOARCH=wasm go test -tags=sigdebug ./...
 go run -tags=sigdebug .
 ```
 
-### Zero-Boilerplate Automatic Goroutine Ownership Locking
+### Goroutine / Thread Ownership Policies (`RuntimeOptions.OwnerCheck`)
 
-In `-tags=sigdebug` or `-race` builds, **no manual registration call is required**: the first goroutine that invokes any reactive operation on `rt` (e.g., `NewSignal`, `NewComputed`, `Effect`, `Flush`) is **automatically and permanently locked in** as `rt`'s sole legal owner via atomic CAS. (Constructing `rt := signals.NewRuntime()` inside a parent `NewXxx()` struct constructor and handing it to a dedicated `go x.Loop()` goroutine works seamlessly because ownership locks on first reactive use.)
+In `-tags=sigdebug` or `-race` builds (completely ignored with `0 ns` / `0 B` overhead in production builds):
+
+1. **Default (`OwnerCheck: nil`) — Single Persistent Goroutine**:
+   - The first goroutine to invoke any reactive operation on `rt` is **automatically and permanently locked in** as `rt`'s sole legal owner via atomic CAS (no manual registration call required; `NewXxx()` parent constructor + child `go x.Loop()` works out of the box).
+2. **CGo Main-Thread Callbacks / `iter.Pull` / Serial Actor Pools (`OwnerCheck: signals.SerialGoroutines`)**:
+   - Use when callbacks execute **serially** across rotating Go goroutine IDs (e.g., Godot `graphics.gd` `Ready`/`Process` CGo `extram` callbacks + `iter.Pull` + `gd test`, macOS Cocoa/AppKit, GTK/Qt, or actor worker pools):
+     ```go
+     rt := signals.NewRuntime(signals.RuntimeOptions{
+         OwnerCheck: signals.SerialGoroutines,
+     })
+     ```
+   - Disables permanent single-`goid` pinning while still enforcing **active concurrent-call exclusion** (`*CrossGoroutineError` on overlapping goroutines) and **`Resource` background `loader` guards**.
+3. **Custom OS Main-Thread Guard (`OwnerCheck: isMainOSThread`)**:
+   - Pass an engine's thread check predicate (`func() bool`, returning `true` on the allowed OS thread): enables serial `goid` rotation AND catches off-thread access **even while `rt` is idle between frames**.
 
 ---
 

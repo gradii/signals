@@ -4,9 +4,12 @@ package signals
 
 import (
 	"context"
+	"iter"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/stretchr/testify/assert"
@@ -238,5 +241,201 @@ func TestDebugRuntimeOwnershipGuard(t *testing.T) {
 			assert.Equal(t, 1, winCount, "exactly one goroutine must claim ownership")
 			assert.Equal(t, 1, panicCount, "contending goroutine must deterministically panic *CrossGoroutineError")
 		}
+	})
+
+	t.Run("OwnerCheck: SerialGoroutines allows iter.Pull + rotating CGo-style callback goroutines serially while blocking concurrent overlap and loader access", func(t *testing.T) {
+		wakeCh := make(chan struct{}, 1)
+		rt := NewRuntime(RuntimeOptions{
+			Scheduler: func(_ func()) {
+				select {
+				case wakeCh <- struct{}{}:
+				default:
+				}
+			},
+			OwnerCheck: SerialGoroutines,
+		})
+
+		var (
+			scope    *DestroyRef
+			score    *Signal[int]
+			doubled  *Computed[int]
+			selected *LinkedSignal[int]
+			observed int
+			cleanups int
+		)
+
+		// 1. Bootstrap inside an iter.Pull coroutine (distinct runtime coroutine GID, like graphics.gd main()).
+		next, stop := iter.Pull(func(yield func(int) bool) {
+			scope = rt.NewDestroyRef()
+			score = rt.NewSignal(10, SignalOptions[int]{DebugName: "godotScore"})
+			doubled = rt.NewComputed(func() int { return score.Get() * 2 })
+			selected = rt.NewLinkedSignal(doubled.Get)
+			rt.Effect(func() {
+				observed = selected.Get()
+				rt.OnCleanup(func() { cleanups++ })
+			}, EffectOptions{DestroyRef: scope})
+			yield(observed)
+		})
+		initVal, ok := next()
+		stop()
+		require.True(t, ok)
+		assert.Equal(t, 20, initVal)
+
+		// Helper simulating sequential CGo extram callbacks (Ready -> Process -> OnPressed -> ExitTree),
+		// each running on a freshly spawned goroutine ID but strictly serialized in time.
+		runSerialCallback := func(fn func()) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				fn()
+			}()
+			<-done
+		}
+
+		// 2. Rotating callbacks across distinct goroutines succeed with zero false positives.
+		for frame := 1; frame <= 5; frame++ {
+			v := (frame + 1) * 10
+			runSerialCallback(func() {
+				rt.Batch(func() {
+					score.Set(v)
+				})
+				rt.Flush()
+				assert.Equal(t, v*2, observed)
+			})
+		}
+		assert.Equal(t, 5, cleanups)
+
+		// 3. Concurrent overlap while a callback goroutine is actively executing MUST panic *CrossGoroutineError
+		//    without wedging activeOwner for subsequent frames.
+		inCallback := make(chan struct{})
+		releaseCallback := make(chan struct{})
+		cbDone := make(chan struct{})
+		go func() {
+			defer close(cbDone)
+			rt.Batch(func() {
+				close(inCallback)
+				<-releaseCallback
+				score.Set(77)
+			})
+			rt.Flush()
+		}()
+		<-inCallback
+
+		var rogueRead, rogueWrite, rogueFlush any
+		rogueDone := make(chan struct{})
+		go func() {
+			defer close(rogueDone)
+			func() {
+				defer func() { rogueRead = recover() }()
+				_ = score.Get()
+			}()
+			func() {
+				defer func() { rogueWrite = recover() }()
+				score.Set(999)
+			}()
+			func() {
+				defer func() { rogueFlush = recover() }()
+				rt.Flush()
+			}()
+		}()
+		<-rogueDone
+
+		_, okRead := rogueRead.(*CrossGoroutineError)
+		require.True(t, okRead, "expected *CrossGoroutineError on concurrent Get(), got %T", rogueRead)
+		_, okWrite := rogueWrite.(*CrossGoroutineError)
+		require.True(t, okWrite, "expected *CrossGoroutineError on concurrent Set(), got %T", rogueWrite)
+		_, okFlush := rogueFlush.(*CrossGoroutineError)
+		require.True(t, okFlush, "expected *CrossGoroutineError on concurrent Flush(), got %T", rogueFlush)
+
+		close(releaseCallback)
+		<-cbDone
+		assert.Equal(t, 154, observed, "legitimate owner callback must finish and subsequent rotation must remain unwedged")
+
+		// 4. Resource background loader touching signals STILL panics *CrossGoroutineError{InLoader: true}.
+		select {
+		case <-wakeCh:
+		default:
+		}
+		runSerialCallback(func() {
+			res := rt.NewResource(
+				score.Get,
+				func(ctx context.Context, v int) (int, error) {
+					_ = score.Get()
+					return v, nil
+				},
+				ResourceOptions[int]{DestroyRef: scope},
+			)
+			_ = res
+		})
+		select {
+		case <-wakeCh:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for loader wakeup")
+		}
+		runSerialCallback(func() {
+			var loaderCaught any
+			func() {
+				defer func() { loaderCaught = recover() }()
+				rt.Flush()
+			}()
+			crossLoader, isCross := loaderCaught.(*CrossGoroutineError)
+			require.True(t, isCross, "expected *CrossGoroutineError from loader in SerialGoroutines mode, got %T", loaderCaught)
+			assert.True(t, crossLoader.InLoader)
+		})
+
+		// 5. Final ExitTree teardown on yet another rotating callback goroutine succeeds cleanly.
+		runSerialCallback(func() {
+			scope.Destroy()
+		})
+	})
+
+	t.Run("custom OwnerCheck predicate allows rotating main-thread callbacks while catching off-thread access even when Runtime is idle", func(t *testing.T) {
+		var mainThreadGID atomic.Uint64
+		rt := NewRuntime(RuntimeOptions{
+			OwnerCheck: func() bool {
+				return currentGID() == mainThreadGID.Load()
+			},
+		})
+
+		runOnSimulatedMainOSThread := func(fn func()) {
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				mainThreadGID.Store(currentGID())
+				defer mainThreadGID.Store(0)
+				fn()
+			}()
+			<-done
+		}
+
+		var hp *Signal[int]
+		runOnSimulatedMainOSThread(func() {
+			hp = rt.NewSignal(100, SignalOptions[int]{DebugName: "mainThreadHP"})
+		})
+		runOnSimulatedMainOSThread(func() {
+			hp.Set(150)
+			assert.Equal(t, 150, hp.Get())
+		})
+
+		// Now Runtime is completely IDLE between frames (mainThreadGID == 0, activeOwner == 0):
+		// a rogue background goroutine touching hp MUST still be caught immediately by OwnerCheck!
+		var offThreadCaught any
+		rogueDone := make(chan struct{})
+		go func() {
+			defer close(rogueDone)
+			defer func() { offThreadCaught = recover() }()
+			hp.Set(999)
+		}()
+		<-rogueDone
+
+		crossErr, ok := offThreadCaught.(*CrossGoroutineError)
+		require.True(t, ok, "expected *CrossGoroutineError when OwnerCheck returns false, got %T", offThreadCaught)
+		assert.True(t, crossErr.OwnerCheckFailed)
+		assert.Equal(t, "mainThreadHP", crossErr.DebugName)
+		assert.Contains(t, crossErr.Error(), "RuntimeOptions.OwnerCheck")
+
+		runOnSimulatedMainOSThread(func() {
+			assert.Equal(t, 150, hp.Get(), "rejected off-thread write must not mutate signal")
+		})
 	})
 }

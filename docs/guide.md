@@ -532,9 +532,12 @@ To keep production builds completely free of debug stub calls and no-op `defer`s
 - **Production Builds (11 `<module>.go` files, `!race && !sigdebug`)**: Compiles pure zero-guard modules where `Runtime` omits all debug fields (**`0 ns`, `0 B`, `0 debug AST nodes`**).
 - **Debug / Race Builds (11 `<module>_debug.go` files, `-race` or `-tags=sigdebug`)**: Compiles full-defense replacement modules — automatically locking per-`Runtime` single-goroutine ownership on first reactive operation, blocking `Computed + Untrack` writes/lifecycle calls, blocking nested `Resource`/`Effect`/`Batch`/writes inside `Resource` `params`, blocking `OnCleanup` inside `EqualFn`/`String()`/`Scheduler`/`DestroyRef`, and blocking signal writes inside `EqualFn`/`String()`. On single-threaded `GOOS=js GOARCH=wasm`, ownership checks adapt automatically to `syscall/js` per-event goroutines while preserving `Resource` `loader` guards.
 
-### Zero-Boilerplate Automatic Goroutine Ownership Locking
+### Goroutine / Thread Ownership Policies (`RuntimeOptions.OwnerCheck`)
 
-Under `-race` or `-tags=sigdebug`, you do not need to call any setup helper: the first goroutine to invoke a reactive operation on `rt` (such as `rt.NewSignal`, `rt.NewComputed`, `rt.Effect`, or `rt.Flush`) is **automatically and permanently locked in** as `rt`'s sole legal owner via atomic CAS (supporting Go's standard `NewXxx()` struct constructor + `go x.Loop()` pattern seamlessly).
+Under `-race` or `-tags=sigdebug` (ignored with zero cost in production builds):
+- **Default (`OwnerCheck: nil`)**: The first goroutine to invoke a reactive operation on `rt` is **automatically and permanently locked in** as `rt`'s sole legal owner via atomic CAS (supporting Go's standard `NewXxx()` struct constructor + `go x.Loop()` pattern seamlessly).
+- **CGo Main-Thread Callbacks / `iter.Pull` / Serial Actor Pools (`OwnerCheck: signals.SerialGoroutines`)**: Disables permanent single-`goid` pinning so rotating goroutines (such as Godot `graphics.gd` CGo `extram` callbacks, Cocoa/GTK main-thread callbacks, `iter.Pull` coroutines, or serial actor handoffs) can take turns serially while concurrent overlapping calls and `Resource` `loader` accesses remain strictly forbidden.
+- **Custom OS Main-Thread Guard (`OwnerCheck: isMainOSThread`)**: Invokes your custom `func() bool` predicate on every reactive operation alongside active concurrent-call exclusion, catching off-thread access even when `rt` is idle between frames.
 
 Any violation immediately panics with a structured `*signals.CrossGoroutineError` (inspectable via `errors.As`):
 1. **Direct reactive calls on `rt` from any non-owning goroutine** (caught 100% of the time, even when `rt`'s owning goroutine is idle in `select`):

@@ -42,7 +42,28 @@ type RuntimeOptions struct {
 	// goroutine-safe (for example, performing a non-blocking send on a buffered channel)
 	// and must not invoke flush() synchronously on a non-owning goroutine.
 	Scheduler func(flush func())
+
+	// OwnerCheck customizes goroutine/thread ownership verification in debug and race
+	// builds (-tags=sigdebug or -race) and is completely ignored (zero memory and zero
+	// CPU overhead) in production builds:
+	//
+	//   - nil (default): permanently locks the first goroutine that invokes any reactive
+	//     operation on the Runtime as its sole legal owner.
+	//   - [SerialGoroutines]: disables permanent single-goroutine ID pinning so different
+	//     goroutines may take turns serially (e.g., CGo main-thread callbacks such as
+	//     Godot/graphics.gd, Cocoa, or GTK, Go iter.Pull coroutines, or serial actor pools),
+	//     while still catching concurrent overlapping calls and Resource loader violations.
+	//   - custom predicate (e.g., an OS main-thread check returning true on the engine's
+	//     main thread): enables serial goroutine rotation and panics with [*CrossGoroutineError]
+	//     whenever OwnerCheck returns false, even when the Runtime is idle between frames.
+	OwnerCheck func() bool
 }
+
+// SerialGoroutines is a built-in [RuntimeOptions.OwnerCheck] policy that allows different
+// goroutines to operate on a [Runtime] serially (one at a time without concurrent overlap),
+// suitable for CGo callback engines (such as Godot/graphics.gd or native GUI toolkits),
+// Go iter.Pull coroutines, and serial actor handoffs.
+func SerialGoroutines() bool { return true }
 
 // SignalOptions configures optional custom equality and debug naming for Signal and Computed
 // (aligned with Angular's CreateSignalOptions<T> / CreateComputedOptions<T>).

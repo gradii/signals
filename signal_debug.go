@@ -26,7 +26,8 @@ func (rt *Runtime) NewSignal[T any](initial T, options ...SignalOptions[T]) *Sig
 	if len(options) > 0 {
 		opts = options[0]
 	}
-	rt.checkGoroutine("Runtime.NewSignal", opts.DebugName)
+	rt.enterGoroutine("Runtime.NewSignal", opts.DebugName)
+	defer rt.leaveGoroutine()
 	var flags nodeFlags
 	if opts.Equal == nil {
 		flags = typeComparabilityFlags[T]()
@@ -41,7 +42,8 @@ func (rt *Runtime) NewSignal[T any](initial T, options ...SignalOptions[T]) *Sig
 
 func (s *Signal[T]) Get() T {
 	s.mustInit()
-	s.rt.checkGoroutine("Signal.Get", s.debugName)
+	s.rt.enterGoroutine("Signal.Get", s.debugName)
+	defer s.rt.leaveGoroutine()
 	producerAccessed(&s.producerNode)
 	return s.value
 }
@@ -49,7 +51,8 @@ func (s *Signal[T]) Get() T {
 func (s *Signal[T]) Set(newValue T) {
 	s.mustInit()
 	rt := s.rt
-	rt.checkGoroutine("Signal.Set", s.debugName)
+	rt.enterGoroutine("Signal.Set", s.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 
 	if evalNodeEqual(&s.producerNode, s.equal, s.value, newValue) {
@@ -69,7 +72,8 @@ func (s *Signal[T]) Update(updater func(current T) T) {
 		panicContract("signals: Signal.Update updater cannot be nil")
 	}
 	rt := s.rt
-	rt.checkGoroutine("Signal.Update", s.debugName)
+	rt.enterGoroutine("Signal.Update", s.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 
 	s.Set(updater(s.value))
@@ -90,7 +94,8 @@ func (s *Signal[T]) String() string {
 
 func (s *Signal[T]) formatWithScope(scope string) string {
 	rt := s.rt
-	rt.checkGoroutine(scope, s.debugName)
+	rt.enterGoroutine(scope, s.debugName)
+	defer rt.leaveGoroutine()
 	var out string
 	rt.withHookScope(scope, true, func() {
 		if s.debugName != "" {

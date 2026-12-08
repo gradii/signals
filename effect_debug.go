@@ -23,7 +23,8 @@ func (d *DestroyRef) mustInit() {
 
 func (rt *Runtime) NewDestroyRef() *DestroyRef {
 	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.NewDestroyRef", "")
+	rt.enterGoroutine("Runtime.NewDestroyRef", "")
+	defer rt.leaveGoroutine()
 	if rt.debug.readOnlyHook {
 		rt.panicContract("signals: illegal NewDestroyRef call inside " + rt.debug.hookScope)
 	}
@@ -33,7 +34,8 @@ func (rt *Runtime) NewDestroyRef() *DestroyRef {
 func (d *DestroyRef) OnDestroy(fn func()) {
 	d.mustInit()
 	rt := d.rt
-	rt.checkGoroutine("DestroyRef.OnDestroy", "")
+	rt.enterGoroutine("DestroyRef.OnDestroy", "")
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"DestroyRef.OnDestroy",
 		"signals: cannot call DestroyRef.OnDestroy inside Resource params",
@@ -52,7 +54,8 @@ func (d *DestroyRef) OnDestroy(fn func()) {
 func (d *DestroyRef) Destroy() {
 	d.mustInit()
 	rt := d.rt
-	rt.checkGoroutine("DestroyRef.Destroy", "")
+	rt.enterGoroutine("DestroyRef.Destroy", "")
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"DestroyRef.Destroy",
 		"signals: cannot call DestroyRef.Destroy inside Resource params",
@@ -119,7 +122,8 @@ func (rt *Runtime) Effect(fn func(), options ...EffectOptions) *EffectRef {
 			panicContract("signals: DestroyRef belongs to a different Runtime")
 		}
 	}
-	rt.checkGoroutine("Runtime.Effect", opts.DebugName)
+	rt.enterGoroutine("Runtime.Effect", opts.DebugName)
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Effect",
 		"signals: cannot create Effect inside Resource params",
@@ -231,7 +235,8 @@ func (rt *Runtime) flushIfUnscheduled() {
 
 func (rt *Runtime) SetScheduler(onSchedule func(flush func())) (prev func(flush func())) {
 	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.SetScheduler", "")
+	rt.enterGoroutine("Runtime.SetScheduler", "")
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"SetScheduler",
 		"signals: cannot call SetScheduler inside Resource params",
@@ -256,7 +261,8 @@ func (rt *Runtime) Batch(fn func()) {
 	if fn == nil {
 		panicContract("signals: Batch fn cannot be nil")
 	}
-	rt.checkGoroutine("Runtime.Batch", "")
+	rt.enterGoroutine("Runtime.Batch", "")
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Batch",
 		"signals: cannot call Batch inside Resource params",
@@ -350,7 +356,8 @@ func (rt *Runtime) drainInbox() bool {
 
 func (rt *Runtime) Flush() {
 	rt.mustNotBeNil()
-	rt.checkGoroutine("Runtime.Flush", "")
+	rt.enterGoroutine("Runtime.Flush", "")
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Flush",
 		"signals: cannot call Flush inside Resource params",

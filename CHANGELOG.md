@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.2] - 2026-12-08
+
+### Features
+- **Configurable Debug Ownership Policy (`RuntimeOptions.OwnerCheck` & `signals.SerialGoroutines`)**:
+  - Added `RuntimeOptions.OwnerCheck func() bool` and built-in `signals.SerialGoroutines` for CGo main-thread callback engines (such as Godot/`graphics.gd`, macOS Cocoa, GTK/Qt), Go `iter.Pull` coroutines, and serial actor pools where callbacks execute serially across rotating Go goroutine IDs.
+  - `OwnerCheck: signals.SerialGoroutines` permits serial goroutine rotation under `-tags=sigdebug` and `-race` while strictly blocking concurrent overlapping reactive calls (via lock-free packed `(depth << 44) | gid` atomic CAS) and `Resource` background `loader` signal access.
+  - Custom `OwnerCheck` predicates (e.g., OS main-thread assertions) enable serial goroutine rotation while catching off-thread access even when the `Runtime` is idle between frames (`CrossGoroutineError.OwnerCheckFailed`).
+  - Completely ignored in production builds (`!race && !sigdebug`) with `0 B` struct overhead and `0 ns` runtime cost.
+
 ## [0.2.1] - 2026-12-08
 
 ### Highlights & Architecture

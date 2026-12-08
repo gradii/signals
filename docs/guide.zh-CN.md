@@ -533,9 +533,12 @@ searchRes := rt.NewResourceWithOpt(
 - **生产默认编译（11 个 `<module>.go`，`!race && !sigdebug`）**：编译纯净零桩版源码，`Runtime` 不含任何调试字段与空方法桩，热路径 **`0 ns`、`0 B`、`0 AST 调试节点`**。
 - **开启 `-race`（如 `go test -race`）或 `-tags=sigdebug`（11 个 `<module>_debug.go`）**：自动切换编译全量契约防御版替代源码！首次调用任意响应式操作时**自动通过原子 CAS 永久锁定所属协程 ID**，同时激活对 `Computed+Untrack` 内写信号/调生命周期、`Resource` `params` 内创建嵌套 `Resource`/`Effect`/`Batch`/写信号、`EqualFn`/`String()`/`Scheduler`/`DestroyRef` 内误调 `OnCleanup`（或在 `EqualFn`/`String()` 内偷写信号）的全量强断言。在单线程 `GOOS=js GOARCH=wasm` 下，会自动兼容浏览器 `js.FuncOf` 每事件协程模型，同时继续保留 `Resource` `loader` 违规拦截。
 
-### 零样板代码的自动协程所有权锁定
+### 协程 / 线程所有权策略（`RuntimeOptions.OwnerCheck`）
 
-开启 `-race` 或 `-tags=sigdebug` 后，**无需调用任何手动绑定函数**：第一个在该 `rt` 上执行响应式操作（如 `rt.NewSignal`、`rt.NewComputed`、`rt.Effect`、`rt.Flush`）的 Goroutine 会被自动永久锁定为唯一合法宿主（天然兼容在父协程 `NewXxx()` 构造函数中先初始化 `rt := signals.NewRuntime()`、再启动专属子协程 `go x.Loop()` 的常见 Go 模式）。
+开启 `-race` 或 `-tags=sigdebug` 后（生产构建完全忽略，0 内存与 CPU 开销）：
+- **默认模式（`OwnerCheck: nil`）**：第一个在该 `rt` 上执行响应式操作的 Goroutine 会被自动永久锁定为唯一合法宿主（无需任何手动绑定代码，且天然兼容父协程 `NewXxx()` 构造 + 子协程 `go x.Loop()` 的写法）。
+- **CGo 主线程回调 / `iter.Pull` / 串行 Actor 接力模式（`OwnerCheck: signals.SerialGoroutines`）**：不永久锁死单个 `goid`，允许不同协程号串行轮流使用 `rt`（适用于 Godot `graphics.gd` 的 CGo `extram` 回调、`gd test`、Cocoa/GTK 原生界面回调、Go `iter.Pull` 协程与 Actor 池），同时通过无锁原子栈计数继续 100% 拦截**多协程并发重入**与 **`Resource` 后台 `loader` 违规访问**。
+- **自定义主线程门禁模式（`OwnerCheck: isMainOSThread`）**：传入引擎自带的主线程校验函数 `func() bool`，在允许主线程 CGo 协程号轮换的同时，即便在两帧之间的空闲期（无活跃调用栈）也能当场抓获后台野线程的违规读写。
 
 一旦锁定后，以下两类违规操作会 100% 立即抛出结构化的 `*signals.CrossGoroutineError`（支持 `errors.As`）：
 1. **任何非所属 Goroutine 直接调用该 `rt` 的 `Get`、`Set`、`Update`、`Effect`、`Flush` 等 API**（即使所属主协程当时恰好阻塞在 `select` 中空闲休眠，也会 100% 当场拦截）：

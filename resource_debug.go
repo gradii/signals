@@ -74,7 +74,8 @@ func (rt *Runtime) NewResourceWithOpt[R, T any](
 			panicContract("signals: DestroyRef belongs to a different Runtime")
 		}
 	}
-	rt.checkGoroutine("Runtime.NewResource", opts.DebugName)
+	rt.enterGoroutine("Runtime.NewResource", opts.DebugName)
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"NewResource",
 		"signals: cannot create Resource inside Resource params",
@@ -533,7 +534,8 @@ func (r *resourceImpl[R, T]) checkOwner(op string) {
 }
 
 func (r *resourceImpl[R, T]) Value() T {
-	r.rt.checkGoroutine("Resource.Value", r.debugName)
+	r.rt.enterGoroutine("Resource.Value", r.debugName)
+	defer r.rt.leaveGoroutine()
 	if r.valueVerComp == nil {
 		r.valueVerComp = r.rt.NewComputed(func() uint64 {
 			return r.state.Get().valVer
@@ -551,7 +553,8 @@ func (r *resourceImpl[R, T]) Value() T {
 }
 
 func (r *resourceImpl[R, T]) Get() (T, error) {
-	r.rt.checkGoroutine("Resource.Get", r.debugName)
+	r.rt.enterGoroutine("Resource.Get", r.debugName)
+	defer r.rt.leaveGoroutine()
 	if err := r.Error(); err != nil {
 		return r.defaultValue, err
 	}
@@ -559,7 +562,8 @@ func (r *resourceImpl[R, T]) Get() (T, error) {
 }
 
 func (r *resourceImpl[R, T]) Status() ResourceStatus {
-	r.rt.checkGoroutine("Resource.Status", r.debugName)
+	r.rt.enterGoroutine("Resource.Status", r.debugName)
+	defer r.rt.leaveGoroutine()
 	if r.statusComp == nil {
 		r.statusComp = r.rt.NewComputed(func() ResourceStatus {
 			return r.state.Get().status
@@ -569,7 +573,8 @@ func (r *resourceImpl[R, T]) Status() ResourceStatus {
 }
 
 func (r *resourceImpl[R, T]) IsLoading() bool {
-	r.rt.checkGoroutine("Resource.IsLoading", r.debugName)
+	r.rt.enterGoroutine("Resource.IsLoading", r.debugName)
+	defer r.rt.leaveGoroutine()
 	if r.isLoadingComp == nil {
 		r.isLoadingComp = r.rt.NewComputed(func() bool {
 			s := r.state.Get().status
@@ -580,7 +585,8 @@ func (r *resourceImpl[R, T]) IsLoading() bool {
 }
 
 func (r *resourceImpl[R, T]) Error() error {
-	r.rt.checkGoroutine("Resource.Error", r.debugName)
+	r.rt.enterGoroutine("Resource.Error", r.debugName)
+	defer r.rt.leaveGoroutine()
 	if r.errVerComp == nil {
 		r.errVerComp = r.rt.NewComputed(func() uint64 {
 			return r.state.Get().errVer
@@ -595,7 +601,8 @@ func (r *resourceImpl[R, T]) Error() error {
 }
 
 func (r *resourceImpl[R, T]) HasValue() bool {
-	r.rt.checkGoroutine("Resource.HasValue", r.debugName)
+	r.rt.enterGoroutine("Resource.HasValue", r.debugName)
+	defer r.rt.leaveGoroutine()
 	if r.hasValueComp == nil {
 		r.hasValueComp = r.rt.NewComputed(func() bool {
 			st := r.state.Get()
@@ -610,7 +617,8 @@ func (r *resourceImpl[R, T]) HasValue() bool {
 
 func (r *resourceImpl[R, T]) Set(value T) {
 	rt := r.rt
-	rt.checkGoroutine("Resource.Set", r.debugName)
+	rt.enterGoroutine("Resource.Set", r.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 	if r.destroyed {
 		return
@@ -636,7 +644,8 @@ func (r *resourceImpl[R, T]) Set(value T) {
 
 func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 	rt := r.rt
-	rt.checkGoroutine("Resource.Update", r.debugName)
+	rt.enterGoroutine("Resource.Update", r.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 	if r.destroyed {
 		return
@@ -654,7 +663,8 @@ func (r *resourceImpl[R, T]) Update(updater func(current T) T) {
 
 func (r *resourceImpl[R, T]) Reload() bool {
 	rt := r.rt
-	rt.checkGoroutine("Resource.Reload", r.debugName)
+	rt.enterGoroutine("Resource.Reload", r.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertWritesAllowed()
 	if r.destroyed {
 		return false
@@ -672,7 +682,8 @@ func (r *resourceImpl[R, T]) Reload() bool {
 
 func (r *resourceImpl[R, T]) Destroy() {
 	rt := r.rt
-	rt.checkGoroutine("Resource.Destroy", r.debugName)
+	rt.enterGoroutine("Resource.Destroy", r.debugName)
+	defer rt.leaveGoroutine()
 	rt.assertSideEffectsAllowed(
 		"Resource.Destroy",
 		"signals: cannot call Resource.Destroy inside Resource params",

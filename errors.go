@@ -11,11 +11,12 @@ const (
 // primitive is read, written, or flushed from a goroutine other than its Runtime's owning goroutine,
 // or from inside a Resource background loader goroutine.
 type CrossGoroutineError struct {
-	Op         string
-	DebugName  string
-	OwnerGID   uint64
-	CurrentGID uint64
-	InLoader   bool
+	Op               string
+	DebugName        string
+	OwnerGID         uint64
+	CurrentGID       uint64
+	InLoader         bool
+	OwnerCheckFailed bool
 }
 
 func (e *CrossGoroutineError) Error() string {
@@ -26,6 +27,12 @@ func (e *CrossGoroutineError) Error() string {
 	if e.InLoader {
 		return fmt.Sprintf(
 			"signals: illegal reactive access %s inside Resource background loader (goroutine %d); read reactive dependencies in Resource params and deliver updates via return value or ScheduleAsync",
+			target, e.CurrentGID,
+		)
+	}
+	if e.OwnerCheckFailed || e.OwnerGID == 0 {
+		return fmt.Sprintf(
+			"signals: illegal cross-goroutine reactive access %s from goroutine %d (rejected by RuntimeOptions.OwnerCheck); use Resource or ScheduleAsync",
 			target, e.CurrentGID,
 		)
 	}
